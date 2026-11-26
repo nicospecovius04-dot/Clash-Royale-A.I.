@@ -1673,6 +1673,174 @@ static void collect(const char *path, int secs, int tick_ms, int speed){
     fprintf(stderr,"collect beendet (%ld Ticks)\n",tick);
 }
 
+
+/* v44: dumplib <datei>  --  libg.so so wie sie ENTSCHLUESSELT im Speicher liegt, als ein Stueck
+   ab der Lib-Base (Luecken/unlesbare Seiten = 0). Dazu die direkt anschliessende .bss.
+   Fuer Ghidra: "Raw Binary", AARCH64:LE:64:v8A, Base Address = ausgegebene Base. */
+static void dumplib_cmd(const char *out){
+    char path[64]; snprintf(path,sizeof path,"/proc/%d/maps",g_pid);
+    FILE *f=fopen(path,"r"); if(!f){ printf("maps nicht lesbar\n"); return; }
+    uintptr_t st[256], en[256]; char pm[256][8]; int n=0, after=0;
+    char line[512];
+    while(fgets(line,sizeof line,f) && n<256){
+        unsigned long s,e; char perms[8]={0}; char rest[400]={0};
+        int nf=sscanf(line,"%lx-%lx %7s %*s %*s %*s %399[^\n]",&s,&e,perms,rest);
+        if(nf<3) continue;
+        if(nf<4) rest[0]=0;
+        int is_lib = strstr(rest,"libg.so")!=NULL;
+        int is_bss = after && (rest[0]==0 || strstr(rest,"[anon:.bss]")) && n>0 && (uintptr_t)s==en[n-1];
+        if(is_lib || is_bss){ st[n]=s; en[n]=e; strncpy(pm[n],perms,7); pm[n][7]=0; n++; after=1; }
+        else if(after && !is_lib) after=0;
+    }
+    fclose(f);
+    if(!n){ printf("libg.so nicht in maps\n"); return; }
+    uintptr_t base=st[0], end=en[n-1];
+    for(int i=0;i<n;i++){ if(st[i]<base) base=st[i]; if(en[i]>end) end=en[i]; }
+    FILE *o=fopen(out,"wb"); if(!o){ printf("kann %s nicht schreiben\n",out); return; }
+    static unsigned char buf[65536], zero[65536];
+    size_t total=0, bad=0;
+    for(uintptr_t a=base; a<end; a+=sizeof buf){
+        size_t len = (end-a) < sizeof buf ? (size_t)(end-a) : sizeof buf;
+        int inmap=0; for(int i=0;i<n;i++) if(a<en[i] && a+len>st[i]) inmap=1;
+        ssize_t r = inmap ? rpm(a,buf,len) : -1;
+        if(r==(ssize_t)len) fwrite(buf,1,len,o);
+        else {                                   /* seitenweise nachlesen, Rest 0 */
+            for(size_t k=0;k<len;k+=4096){
+                size_t l2 = (len-k)<4096 ? len-k : 4096;
+                if(inmap && rpm(a+k,buf,l2)==(ssize_t)l2) fwrite(buf,1,l2,o);
+                else { fwrite(zero,1,l2,o); bad+=l2; }
+            }
+        }
+        total+=len;
+    }
+    fclose(o);
+    printf("libg Dump -> %s\n  Base 0x%lx  Groesse %zu Bytes (%zu unlesbar = 0)\n", out,(unsigned long)base,total,bad);
+    for(int i=0;i<n;i++)
+        printf("  Segment +0x%lx .. +0x%lx  %s\n",(unsigned long)(st[i]-base),(unsigned long)(en[i]-base),pm[i]);
+    printf("Ghidra: Raw Binary, Language AARCH64:LE:64:v8A, Base Address 0x%lx\n",(unsigned long)base);
+}
+
+
+/* v44: towerinfo -- wem gehoeren die Tuerme? Sucht in jedem Turm-Objekt (die 6 Einheiten mit den
+   meisten Max-HP) nach Zeigern auf die beiden Spieler-Objekte und nach Feldern, die die Tuerme
+   sauber 3 + 3 aufteilen (moegliches Team-Feld). Ausgabe zum Auswerten, aendert nichts. */
+static void towerinfo_cmd(void){
+    uintptr_t pl[2]={0,0}; int npl=find_both(pl);
+    static Ent eb[512]; int ne=scan_ents_into(eb,512,0,1);
+    Ent tw[6]; int nt=0;
+    for(int k=0;k<6;k++){                       /* 6 groesste Max-HP */
+        int best=-1;
+        for(int i=0;i<ne;i++){
+            if(eb[i].mh<1000) continue;
+            int used=0; for(int j=0;j<nt;j++) if(tw[j].base==eb[i].base) used=1;
+            if(used) continue;
+            if(best<0 || eb[i].mh>eb[best].mh) best=i;
+        }
+        if(best<0) break;
+        tw[nt++]=eb[best];
+    }
+    printf("Spieler-Objekte: %d  [0]=0x%lx  [1]=0x%lx\n", npl,(unsigned long)pl[0],(unsigned long)pl[1]);
+    for(int j=0;j<nt;j++) printf("Turm %d: 0x%lx  HP %u/%u\n", j,(unsigned long)tw[j].base,tw[j].hp,tw[j].mh);
+    if(nt<6){ printf("weniger als 6 Tuerme gefunden -- im laufenden Match ausfuehren\n"); return; }
+    enum { SZ = 0x800 };
+    static unsigned char m[6][SZ];
+    for(int j=0;j<6;j++) if(rpm(tw[j].base,m[j],SZ)!=SZ) memset(m[j],0,SZ);
+    /* 1) Zeiger auf Spieler-Objekte */
+    for(int j=0;j<6;j++) for(int o=0;o+8<=SZ;o+=8){
+        uint64_t v; memcpy(&v,m[j]+o,8);
+        for(int q=0;q<2;q++) if(pl[q] && v==pl[q])
+            printf("  Turm %d +0x%03x -> Spieler-Objekt [%d]\n", j,o,q);
+    }
+    /* 2) Felder (4 Byte), die genau 2 Werte haben und 3 + 3 aufteilen */
+    int shown=0;
+    for(int o=0;o+4<=SZ && shown<40;o+=4){
+        uint32_t v[6]; for(int j=0;j<6;j++) memcpy(&v[j],m[j]+o,4);
+        uint32_t a=v[0], b=0; int na=0, nb=0, ok=1, hasb=0;
+        for(int j=0;j<6;j++){ if(v[j]==a) na++; else if(!hasb){ b=v[j]; hasb=1; nb++; } else if(v[j]==b) nb++; else ok=0; }
+        if(ok && hasb && na==3 && nb==3){
+            printf("  Feld +0x%03x teilt 3+3: ", o);
+            for(int j=0;j<6;j++) printf("%s%u", j?",":"", v[j]);
+            printf("\n"); shown++;
+        }
+    }
+}
+
+
+/* v44b: towerscan -- sucht ein Seiten-/Team-Feld der Tuerme. Erwartete Aufteilung kommt aus den
+   Max-HP: der hoehere Koenig gehoert zu den hoeheren Prinzessinnen (eigene Seite = Gruppe A).
+   Sucht direkt im Turm-Objekt (1/4 Byte) und eine Zeiger-Ebene tiefer (4 Byte). */
+static int grp_ok(const uint32_t *v, const int *g){
+    uint32_t a=0,b=0; int ha=0,hb=0;
+    for(int j=0;j<6;j++){
+        if(g[j]==0){ if(!ha){a=v[j];ha=1;} else if(v[j]!=a) return 0; }
+        else       { if(!hb){b=v[j];hb=1;} else if(v[j]!=b) return 0; }
+    }
+    return ha && hb && a!=b;
+}
+static void towerscan_cmd(void){
+    static Ent eb[512]; int ne=scan_ents_into(eb,512,0,1);
+    Ent tw[6]; int nt=0;
+    for(int k=0;k<6;k++){
+        int best=-1;
+        for(int i=0;i<ne;i++){
+            if(eb[i].mh<1000) continue;
+            int used=0; for(int j=0;j<nt;j++) if(tw[j].base==eb[i].base) used=1;
+            if(used) continue;
+            if(best<0 || eb[i].mh>eb[best].mh) best=i;
+        }
+        if(best<0) break;
+        tw[nt++]=eb[best];
+    }
+    if(nt<6){ printf("weniger als 6 Tuerme -- im laufenden Match ausfuehren\n"); return; }
+    /* Gruppen: 2 Koenige = 2 groesste Max-HP; Prinzessinnen-Paare = gleiche Max-HP */
+    int g[6]; uint32_t kA = tw[0].mh>tw[1].mh?tw[0].mh:tw[1].mh;   /* tw ist nach mh sortiert */
+    uint32_t pmax=0; for(int j=2;j<6;j++) if(tw[j].mh>pmax) pmax=tw[j].mh;
+    for(int j=0;j<6;j++) g[j] = (j<2) ? (tw[j].mh==kA?0:1) : (tw[j].mh==pmax?0:1);
+    int na=0; for(int j=0;j<6;j++) na+=(g[j]==0);
+    printf("Gruppe A (hoeheres Level): "); for(int j=0;j<6;j++) if(g[j]==0) printf("%u ",tw[j].mh); printf("\n");
+    if(na!=3){ printf("Max-HP trennen die Seiten nicht eindeutig (gleiches Level?) -- abgebrochen\n"); return; }
+    enum { SZ=0x800, SZ2=0x400 };
+    static unsigned char m[6][SZ], m2[6][SZ2];
+    for(int j=0;j<6;j++) if(rpm(tw[j].base,m[j],SZ)!=SZ) memset(m[j],0,SZ);
+    int hits=0;
+    for(int o=0;o<SZ && hits<60;o++){                 /* 1 Byte */
+        uint32_t v[6]; for(int j=0;j<6;j++) v[j]=m[j][o];
+        if(grp_ok(v,g)){ int ia=-1,ib=-1; for(int j=0;j<6;j++){ if(g[j]==0&&ia<0)ia=j; if(g[j]==1&&ib<0)ib=j; }
+            printf("  +0x%03x (1 Byte): A=%u  B=%u\n",o,v[ia],v[ib]); hits++; }
+    }
+    for(int o=0;o+4<=SZ && hits<60;o+=4){             /* 4 Byte */
+        uint32_t v[6]; for(int j=0;j<6;j++) memcpy(&v[j],m[j]+o,4);
+        if(grp_ok(v,g)){ int ia=-1,ib=-1; for(int j=0;j<6;j++){ if(g[j]==0&&ia<0)ia=j; if(g[j]==1&&ib<0)ib=j; }
+            printf("  +0x%03x (4 Byte): A=%u (0x%x)  B=%u (0x%x)\n",o,v[ia],v[ia],v[ib],v[ib]); hits++; }
+    }
+    for(int o=0;o+8<=SZ && hits<80;o+=8){             /* eine Zeiger-Ebene tiefer */
+        uint64_t p[6]; int allp=1;
+        for(int j=0;j<6;j++){ memcpy(&p[j],m[j]+o,8); if(!is_ptr(p[j])) allp=0; }
+        if(!allp) continue;
+        int okr=1; for(int j=0;j<6;j++) if(rpm((uintptr_t)p[j],m2[j],SZ2)!=SZ2) okr=0;
+        if(!okr) continue;
+        for(int o2=0;o2+4<=SZ2 && hits<80;o2+=4){
+            uint32_t v[6]; for(int j=0;j<6;j++) memcpy(&v[j],m2[j]+o2,4);
+            if(grp_ok(v,g)){ int ia=-1,ib=-1; for(int j=0;j<6;j++){ if(g[j]==0&&ia<0)ia=j; if(g[j]==1&&ib<0)ib=j; }
+                printf("  +0x%03x -> +0x%03x: A=%u (0x%x)  B=%u (0x%x)\n",o,o2,v[ia],v[ia],v[ib],v[ib]); hits++; }
+        }
+    }
+    if(!hits) printf("kein Feld gefunden, das die Seiten trennt\n");
+}
+
+
+/* v44c: teams -- Byte an +0x7f8 (Kandidat Team-Feld) fuer ALLE Einheiten anzeigen */
+static void teams_cmd(void){
+    static Ent eb[512]; int ne=scan_ents_into(eb,512,0,1);
+    int cnt[3]={0,0,0};
+    for(int i=0;i<ne;i++){
+        unsigned char b=0xff; int ok = rpm(eb[i].base+0x7f8,&b,1)==1;
+        printf("  0x%lx  HP %5u/%5u  +0x7f8=%s%u\n",(unsigned long)eb[i].base,eb[i].hp,eb[i].mh, ok?"":"? ", ok?b:0);
+        if(ok && b<=1) cnt[b]++; else cnt[2]++;
+    }
+    printf("Team 0: %d  Team 1: %d  anderes/unlesbar: %d\n",cnt[0],cnt[1],cnt[2]);
+}
+
 /* ===================================================================== */
 static int run_cmd(char *p){
     while(*p==' '||*p=='\t') p++;
@@ -1713,6 +1881,13 @@ static int run_cmd(char *p){
     }
     if(strncmp(p,"handfind",8)==0){ int sec=60; sscanf(p+8,"%d",&sec); handfind_cmd(sec); return 0; }
     if(strncmp(p,"handwatch",9)==0){ int sec=40; sscanf(p+9,"%d",&sec); handwatch_cmd(sec); return 0; }
+    if(strncmp(p,"towerinfo",9)==0){ towerinfo_cmd(); return 0; }
+    if(strncmp(p,"towerscan",9)==0){ towerscan_cmd(); return 0; }
+    if(strncmp(p,"teams",5)==0){ teams_cmd(); return 0; }
+    if(strncmp(p,"dumplib",7)==0){
+        char *o=p+7; while(*o==' ') o++;
+        dumplib_cmd(*o?o:"/data/local/tmp/libg_dump.bin"); return 0;
+    }
     if(strncmp(p,"ents",4)==0){ ents(); return 0; }
     if(strncmp(p,"bot",3)==0){ bot(); return 0; }
     if(strncmp(p,"savefile",8)==0){
