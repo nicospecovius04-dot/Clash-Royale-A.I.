@@ -1,0 +1,117 @@
+{
+ "cards": {
+  "26000096": {
+   "name": "#26000096",
+   "hp": 1431.0,
+   "n_speed": 2,
+   "n_range": 3,
+   "t_dps": 2.8
+  },
+  "28000001": {
+   "name": "Arrows",
+   "hp": 130.0,
+   "n_speed": 2,
+   "n_range": 1,
+   "t_dps": 0.6
+  },
+  "26000000": {
+   "name": "Knight",
+   "hp": 119.0,
+   "n_speed": 1,
+   "n_range": 0,
+   "t_dps": 0.2
+  },
+  "26000001": {
+   "name": "Archers",
+   "hp": 1718.0,
+   "n_speed": 0,
+   "n_range": 1,
+   "t_dps": 9.4
+  },
+  "26000102": {
+   "name": "#26000102",
+   "hp": 212.0,
+   "n_speed": 0,
+   "n_range": 0,
+   "t_dps": 0.0
+  },
+  "27000006": {
+   "name": "Tesla",
+   "hp": 1718.0,
+   "n_speed": 1,
+   "n_range": 3,
+   "dps": 60.86002194951614,
+   "t_dps": 10.0
+  },
+  "27000008": {
+   "name": "X-Bow",
+   "hp": 176.0,
+   "n_speed": 1,
+   "n_range": 0,
+   "t_dps": 0.0
+  },
+  "27000009": {
+   "name": "Tombstone",
+   "hp": 846.0,
+   "n_speed": 1,
+   "n_range": 0,
+   "t_dps": 0.0
+  },
+  "27000010": {
+   "name": "Furnace",
+   "hp": 130.0,
+   "n_speed": 1,
+   "n_range": 1,
+   "t_dps": 1.0
+  },
+  "26000010": {
+   "name": "Skeletons",
+   "hp": 119.0,
+   "speed": 1.3047166844168732,
+   "n_speed": 9,
+   "n_range": 3,
+   "t_dps": 5.4
+  },
+  "28000011": {
+   "name": "The Log",
+   "hp": 2822.0,
+   "n_speed": 1,
+   "n_range": 0,
+   "t_dps": 1.0
+  },
+  "26000049": {
+   "name": "Bats",
+   "hp": 3619.0,
+   "n_speed": 2,
+   "n_range": 3,
+   "t_dps": 1.0
+  },
+  "26000020": {
+   "name": "Giant Skeleton",
+   "hp": 1063.0,
+   "n_speed": 1,
+   "n_range": 0,
+   "t_dps": 0.0
+  },
+  "26000084": {
+   "name": "Electro Spirit",
+   "hp": 377.0,
+   "n_speed": 0,
+   "n_range": 0,
+   "t_dps": 0.0
+  }
+ },
+ "towers": {
+  "P": {
+   "dps": 49.65966262207751,
+   "range": 7.5,
+   "t": 185.8
+  },
+  "K": {
+   "dps": 69.95650961230538,
+   "range": 7.5,
+   "t": 96.8
+  }
+ },
+ "n_episodes": 3
+}

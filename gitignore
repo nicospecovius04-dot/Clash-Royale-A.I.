@@ -1,0 +1,30 @@
+# Daten und Aufnahmen
+crbot_data/
+selbst/
+*.jsonl
+
+# Modelle, Datensätze, Laufzeit-Stände
+crtrain/model.npz
+crtrain/model_meta.json
+crtrain/modelle/
+crtrain/*.npz
+crtrain/dataset*
+crtrain/auto_ds*
+crtrain/kartenwerte.json
+crtrain/tuning.json
+crtrain/ergebnisse.csv
+crtrain/selftest_data/
+
+# Geräte-/Nutzer-spezifisch
+calib.json
+crtrain/calib.json
+crtrain/buttons/
+
+# Builds
+crmem
+crmem2
+*.o
+
+# Python
+__pycache__/
+*.pyc
