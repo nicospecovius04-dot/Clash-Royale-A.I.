@@ -158,29 +158,14 @@ def main():
     norms = learn_norms(episodes)
     print(f"Positions-Normierung fuer {len(norms)} Layout(s)")
 
-    # ---------- 1. Durchlauf: Zuege, Seiten, Max-HP -> Karte ----------
-    pass1, mh_votes, cost_votes = [], defaultdict(Counter), defaultdict(Counter)
+    # ---------- 1. Durchlauf: Zuege und Seiten; Kosten unbekannter Karten lernen ----------
+    pass1, cost_votes = [], defaultdict(Counter)
     for ep in episodes:
         tr = run_pass1(ep, norms)
         pass1.append(tr)
         for pl in tr.plays:
-            if pl["card"] is None:
-                continue
-            for b in pl["units"]:
-                pass
-        # Max-HP der Einheiten eines benannten Zugs -> Karte (fuer Gegner ohne lesbare Hand)
-        seen = {}
-        for tk in ep:
-            for e in tk["ents"]:
-                seen.setdefault(e["b"], e["mh"])
-        for pl in tr.plays:
-            if pl["card"] is not None and len(pl["units"]) == 1:
-                mh = seen.get(pl["units"][0])
-                if mh:
-                    mh_votes[str(mh)][pl["card"]] += 1
             if pl["card"] is not None and card_cost(pl["card"]) is None and pl["cost"]:
                 cost_votes[pl["card"]][pl["cost"]] += 1
-    mh_card = {k: v.most_common(1)[0][0] for k, v in mh_votes.items() if v.most_common(1)[0][1] >= 2}
     extra = {}
     for cid, votes in cost_votes.items():
         tot = sum(votes.values())
@@ -275,7 +260,7 @@ def main():
         af = {}
         simv = {}
 
-        tr = GameTracker(norms, mh_card)
+        tr = GameTracker(norms)
         tr.preset(tr1.tower_side, tr1.tower_lane, tr1.dirs)
         phi0 = np.zeros(len(ep), np.float32)
         feat, slot, threat = {}, {}, {}
@@ -410,7 +395,7 @@ def main():
             "play_logit_shift": shift,
             "n_spell_cells": int(sum(1 for h, s, c in zip(S["hand"], S["y_slot"], S["y_cell"])
                                      if s >= 0 and c >= 0 and card_role(h[s]) == "spell")),
-            "x_bins": X_BINS, "y_bins": Y_BINS, "norms": norms, "mh_card": mh_card,
+            "x_bins": X_BINS, "y_bins": Y_BINS, "norms": norms,
             "extra_cards": extra, "card_vocab": sorted(int(c) for c in vocab if c is not None and c >= 0),
             "horizon_s": HORIZON_S, "gamma": GAMMA, "n_own_matches": n_own, "nur_selbst": bool(args.nur_selbst)}
     json.dump(meta, open(args.out + "_meta.json", "w"), indent=1)

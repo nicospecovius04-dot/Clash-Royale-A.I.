@@ -61,8 +61,7 @@ def sim_match(f, t0, own_flag, decks, hand_visible, ticks=900, both_hands=False)
             if CARDS[pick][2] != "spell":
                 y, x = raw_from_own(place[0], place[1], p)
                 units.append({"b": "%x" % nb, "p": p, "id": pick, "y": y, "x": x, "age": 0,
-                              "mh": CARDS[pick][1] * 400 + 150,
-                              "mem": R.random() < 0.8})   # crmem findet die Karte meist im Speicher
+                              "mh": CARDS[pick][1] * 400 + 150})
                 nb += 0x200
         # Kampf: gegnerische Einheiten nah beieinander schaden sich (billige Konter wirken)
         for u in units:
@@ -79,7 +78,7 @@ def sim_match(f, t0, own_flag, decks, hand_visible, ticks=900, both_hands=False)
                 ti = 4 if u["p"] == 0 else 1          # Tuerme 0-2 gehoeren P0, 3-5 P1
                 thp[ti] = max(0, thp[ti] - 4)
                 u["hp"] -= 0.08 * u["mh"]             # der Turm schiesst zurueck
-        ents = [{"b": b, "hp": thp[k], "mh": mh, "c70": 0, "cf0": 0, "nm": ""}
+        ents = [{"b": b, "hp": thp[k], "mh": mh}
                 for k, (b, mh) in enumerate(towers) if thp[k] > 0]
         alive = []
         for u in units:
@@ -89,10 +88,7 @@ def sim_match(f, t0, own_flag, decks, hand_visible, ticks=900, both_hands=False)
             if u["age"] > 150 or u["hp"] <= 0 or not (0 <= u["y"] <= 36):
                 continue
             alive.append(u)
-            e = {"b": u["b"], "hp": max(1, u["hp"]), "mh": u["mh"],
-                 "c70": 1000 + u["id"] % 1000, "cf0": 7, "nm": "Unit%d" % (u["id"] % 100)}
-            if u["mem"]:
-                e.update({"cid": u["id"], "cn": CARDS[u["id"]][0]})
+            e = {"b": u["b"], "hp": max(1, u["hp"]), "mh": u["mh"]}
             if u["age"] >= 4:   # collect lockt die Position nach ~4 Ticks Bewegung
                 e.update({"pos": [round(u["x"], 3), round(u["y"], 3), round(R.random() * 5, 3)],
                           "pc": 777, "po": 128, "d": 1 if u["p"] == 0 else -1})
@@ -134,7 +130,7 @@ def main():
     from tracker import GameTracker
     from features import featurize, slot_info, placement_mask, cell_center
     pol = Policy("selftest_data/model")
-    tr = GameTracker(pol.meta["norms"], pol.meta.get("mh_card"))
+    tr = GameTracker(pol.meta["norms"])
     for ln in list(open("selftest_data/own.jsonl"))[:300]:
         tr.update(json.loads(ln))
     x = featurize(tr, 0)

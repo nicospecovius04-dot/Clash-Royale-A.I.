@@ -10,7 +10,7 @@
 #
 # Selbst-Lernen braucht Ausprobieren: standardmaessig entscheidet er zufaellig nach seinen
 # Wahrscheinlichkeiten (+ --explore Anteil komplett zufaelliger Zellen). --greedy = immer das Beste.
-import os, sys, json, time, argparse, subprocess, csv, shutil, threading
+import os, sys, json, time, argparse, subprocess, csv, shutil, threading, queue
 import numpy as np
 
 from features import featurize, slot_info, placement_mask, cell_center, FEAT_DIM
@@ -29,6 +29,12 @@ CFG = {
     "status_every_s": 3.0,
     "freeze_s": 10.0,            # so lange nichts veraendert = Match-Ende (Endbildschirm)
     "min_match_s": 90.0,         # vorher gilt Stillstand NICHT als Ende
+    "silence_restart_s": 30.0,   # crmem hat schon Zeilen geschickt, dann kommt so lange keine mehr -> neu starten
+    "startup_silence_s": 120.0,  # Start: crmem scannt erst den ganzen Speicher, bevor die erste Zeile kommt
+    "max_silent_restarts": 3,    # so viele Neustarts hintereinander OHNE jede Zeile, dann aufgeben statt endlos neu starten
+    "rescan_quiet_s": 30.0,      # so lange nach einer crmem-Neusuche zaehlt Stillstand NICHT als Ende
+    "img_check_s": 5.0,          # Abstand der Endbildschirm-Pruefungen (Screenshot)
+    "freeze_blind_s": 45.0,      # ohne Bilderkennung: so lange muss alles stillstehen
     "probe_cell": (0.04, 0.5),   # Erkennungs-Zug: hinten Mitte, eigene Seite
     "cooldown_s": 1.0,           # Mindestabstand zwischen zwei Zuegen (zusaetzlich: warten bis der letzte angekommen ist)
     "card_slots_px": [(330, 1760), (530, 1760), (730, 1760), (930, 1760)],
@@ -58,6 +64,17 @@ def load_calib():
             CFG[k] = cal[k]
     CFG["_calib_keys"] = list(cal.keys())
     return True
+
+
+def kill_crmem():
+    """Alle crmem2-Prozesse auf dem Handy beenden. 'pkill -x' trifft nur den Prozessnamen 'crmem2'.
+    Das fruehere 'pkill -f crmem2' traf JEDEN Prozess, in dessen Kommandozeile 'crmem2' vorkommt:
+    auch die su/sh-Huellen, auch von Hand gestartete Instanzen, auch den eigenen adb-Aufruf."""
+    try:
+        subprocess.run([CFG["adb"], "shell", "su -c 'pkill -x crmem2'"], capture_output=True,
+                       stdin=subprocess.DEVNULL, timeout=20)
+    except Exception:
+        pass
 
 
 def adb_tap(x, y):
@@ -99,6 +116,32 @@ def menu_action(kind, live):
             return
         print(f"  [bild] '{name}' nicht gefunden -- nehme die aufgenommene Tipp-Folge")
     run_seq("end_sequence" if kind == "end" else "start_sequence", live)
+
+
+def end_screen_seen():
+    """True = 'ok'-Button sichtbar (Endbildschirm), False = nicht sichtbar,
+    None = nicht pruefbar (kein OpenCV, keine Vorlage 'ok' oder Screenshot fehlgeschlagen)"""
+    import buttons
+    if buttons.cv2 is None or not buttons.have("ok"):
+        return None
+    img = buttons.screenshot(CFG["adb"])
+    if img is None:
+        return None
+    hit = buttons.find(img, "ok")
+    return bool(hit and hit[2] >= buttons.THRESH)
+
+
+def stillstand_is_end(now, last_change, last_rescan, last_check, seen_fn):
+    """Daten stehen still -- ist das wirklich das Match-Ende?
+    Nicht waehrend/kurz nach einer crmem-Neusuche (alte Objekte liefern eingefrorene Werte).
+    Mit Bilderkennung: nur wenn der 'ok'-Button zu sehen ist. Ohne: erst nach freeze_blind_s.
+    -> (ist_ende, neuer_zeitpunkt_der_letzten_pruefung)"""
+    if now - last_rescan < CFG["rescan_quiet_s"] or now - last_check < CFG["img_check_s"]:
+        return False, last_check
+    seen = seen_fn()
+    if seen is None:
+        return now - last_change > CFG["freeze_blind_s"], now
+    return seen, now
 
 
 def to_screen(y, x):
@@ -186,7 +229,7 @@ def start_model(path, data_glob):
         print(f"[nur selbst] altes Replay-Modell gesichert: modelle/{stamp}")
     net = Net([], seed=int(time.time()) % 1000)
     meta = {"feat_dim": FEAT_DIM, "n_cells": N_CELLS, "x_bins": X_BINS, "y_bins": Y_BINS, "norms": norms,
-            "mh_card": {}, "extra_cards": {}, "feature_version": FEATURE_VERSION, "play_logit_shift": -5.0,
+            "extra_cards": {}, "feature_version": FEATURE_VERSION, "play_logit_shift": -5.0,
             "n_spell_cells": 0, "n_own_matches": 0, "untrained": True, "nur_selbst": True,
             "trained": time.strftime("start_%Y-%m-%d %H:%M:%S")}
     net.save(path, meta)
@@ -326,43 +369,105 @@ def main():
 
     RESCAN = [0.0]                            # Zeitpunkt der letzten Neusuche in crmem
     RESTART = [False]                         # crmem collect neu starten (alte Objekte)
+    IMG = [0.0]                               # Zeitpunkt der letzten Endbildschirm-Pruefung
     if args.from_file:
         proc, stream, args.live = None, open(args.from_file, encoding="utf-8"), False
     else:
-        cmd = f"su -c '{CFG['crmem']} {CFG['pkg']} collect - 0 {CFG['tick_ms']}'"
+        cmd = f"su -c 'exec {CFG['crmem']} {CFG['pkg']} collect - 0 {CFG['tick_ms']}'"
         PROC = [None]
+        QUE = [None]
+        ST = [None]
 
         def start_collect():
             p = subprocess.Popen([CFG["adb"], "shell", cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 text=True, bufsize=1, errors="replace")
+                                 stdin=subprocess.DEVNULL, text=True, bufsize=1, errors="replace")
+            q = queue.Queue()
+            st = {"first": False, "t0": time.time()}   # kam von DIESEM crmem schon eine Zeile? / Startzeit
 
-            def pipe_err(pp=p):
+            def pipe_out(pp=p, qq=q, st=st):
+                # stdout in einem eigenen Thread lesen: so blockiert die Hauptschleife nie auf readline()
+                for ln in pp.stdout:
+                    st["first"] = True
+                    qq.put(ln)
+                qq.put(None)                     # Stream zu Ende
+
+            def pipe_err(pp=p, st=st):
                 for ln in pp.stderr:
-                    if any(k in ln for k in ("Spieler", "Player-Objekte", "neu gesucht", "nicht gefunden", "FEHLER")):
+                    if not st["first"] and ln.strip():
+                        print("[crmem-start] " + ln.strip())      # solange noch nichts kam: alles zeigen
+                        if "neu gesucht" in ln:
+                            RESCAN[0] = time.time()
+                        continue
+                    if any(k in ln for k in ("Spieler", "Player-Objekte", "neu gesucht", "nicht gefunden", "FEHLER",
+                                             "Wartungsblock", "veraendert/verschwunden")):
                         print("[crmem] " + ln.strip())
                     if "neu gesucht" in ln:
                         RESCAN[0] = time.time()
+            threading.Thread(target=pipe_out, daemon=True).start()
             threading.Thread(target=pipe_err, daemon=True).start()
             PROC[0] = p
+            QUE[0] = q
+            ST[0] = st
             return p
 
+        def restart_collect(why):
+            p = PROC[0]
+            try:
+                p.terminate()
+            except Exception:
+                pass
+            kill_crmem()
+            time.sleep(1.0)                      # dem Handy Zeit lassen, den Prozess wirklich zu beenden
+            print(f"[crmem] neu gestartet ({why}) -> sucht frisch")
+            start_collect()
+            RESCAN[0] = time.time()
+
         def collect_lines():
+            last_line = time.time()
+            eof_fails = 0
+            silent_restarts = 0
             while True:
-                p = PROC[0]
-                ln = p.stdout.readline()
                 if RESTART[0]:
                     RESTART[0] = False
-                    try:
-                        p.terminate()
-                        subprocess.run([CFG["adb"], "shell", "su -c 'pkill -f crmem2'"], capture_output=True)
-                    except Exception:
-                        pass
-                    print("[crmem] neu gestartet (alte Spieler-Objekte) -> sucht frisch")
-                    start_collect()
+                    restart_collect("alte Spieler-Objekte")
+                    last_line = time.time()
                     continue
-                if not ln:
-                    break
+                try:
+                    ln = QUE[0].get(timeout=1.0)
+                except queue.Empty:
+                    started = ST[0]["first"]
+                    limit = CFG["silence_restart_s"] if started else CFG["startup_silence_s"]
+                    if time.time() - last_line > limit:
+                        if not started:
+                            silent_restarts += 1
+                            if silent_restarts >= CFG["max_silent_restarts"]:
+                                print(f"[crmem] {silent_restarts}x gestartet, aber nie eine Zeile bekommen -> gebe auf. "
+                                      "Pruefen: Spiel offen? crmem2 auf dem Handy (adb push)? "
+                                      "Von Hand: adb shell su -c \"/data/local/tmp/crmem2 com.supercell.clashroyale players\"")
+                                break
+                        restart_collect(f"{limit:.0f} s keine Zeile")
+                        last_line = time.time()
+                    continue
+                if ln is None:                   # Stream zu Ende (crmem beendet / adb weg)
+                    eof_fails += 1
+                    try:
+                        rc = PROC[0].wait(timeout=3)
+                    except Exception:
+                        rc = None
+                    print(f"[crmem] Stream zu Ende nach {time.time() - ST[0]['t0']:.1f} s, "
+                          f"adb-Exitcode {rc} (143 = SIGTERM, 137 = SIGKILL, 139 = Absturz, 0 = normal, None = unbekannt)")
+                    if eof_fails > 5:
+                        break
+                    time.sleep(3.0)
+                    restart_collect(f"Stream beendet, Versuch {eof_fails}")
+                    last_line = time.time()
+                    continue
+                eof_fails = 0
+                silent_restarts = 0
+                last_line = time.time()
                 yield ln
+        kill_crmem()                              # Waisen vom letzten Lauf (Strg+C beendet nur den adb-Client)
+        time.sleep(1.0)
         start_collect()
         proc = PROC[0]
         stream = collect_lines()
@@ -379,7 +484,7 @@ def main():
     # Match-Zustand
     def new_match():
         tactics.P = tuning.sample(TUNE, rng, explore=not args.greedy)
-        return {"tr": GameTracker(pol.meta["norms"], pol.meta.get("mh_card")), "own": args.own,
+        return {"tr": GameTracker(pol.meta["norms"]), "own": args.own,
                 "probe": None, "last_probe": 0.0, "fails": 0, "last_play": -99.0, "last_try": None,
                 "y_shift": 0.0, "plays": 0, "start": time.time(), "slot_votes": {},
                 "x_pairs": [], "pending_x": [], "dir_probe": 0.0,
@@ -410,7 +515,7 @@ def main():
         try:
             from build_dataset import learn_norms
             nn = dict(pol.meta["norms"]); nn.update(learn_norms([Mx["ticks"]]))
-            t2 = GameTracker(nn, pol.meta.get("mh_card"))
+            t2 = GameTracker(nn)
             t2.own = Mx["own"]                     # eigener Spieler wie im Bot (nicht crmems 'own'-Feld)
             for x in Mx["ticks"]:
                 if Mx["own"] is not None and Mx["own"] >= 0:
@@ -507,11 +612,18 @@ def main():
                     was_match = True
                 elif (wall - last_change > CFG["freeze_s"] and wall - M["start"] > CFG["min_match_s"]
                       and wall - last_menu > 12 and was_match):
-                    was_match = False
-                    post_end = True
-                    finish_match("Stillstand")
-                    last_menu = time.time()
-                    continue
+                    if args.from_file:
+                        is_end = True                        # Offline-Replay: kein Handy, keine Neusuche
+                    else:
+                        is_end, IMG[0] = stillstand_is_end(wall, last_change, RESCAN[0], IMG[0], end_screen_seen)
+                        if not is_end and wall - IMG[0] < 0.5:
+                            print("[auto] Stillstand, aber kein Endbildschirm / Neusuche kuerzlich -> Match laeuft weiter")
+                    if is_end:
+                        was_match = False
+                        post_end = True
+                        finish_match("Stillstand")
+                        last_menu = time.time()
+                        continue
             tr = M["tr"]
             if M["own"] is not None and M["own"] >= 0 and M["src"] != M["own"]:
                 tk = canon(tk, M["src"], M["own"])      # crmem-Reihenfolge -> feste Reihenfolge dieses Matches
@@ -523,7 +635,9 @@ def main():
                 hit = [b for b, mh in tr.tower_mh.items() if mh in tr.own_tower_mh]
                 if len(hit) != 3:
                     print(f"[pruefung] eigene_tuerme.json {sorted(tr.own_tower_mh)} passt nicht zu den Tuermen "
-                          f"{sorted(set(tr.tower_mh.values()))} (Turm-Level geaendert?) -> Zuordnung ueber Einheiten")
+                          f"{sorted(set(tr.tower_mh.values()))}, gewaehlte Tuerme {sorted(tr.tower_mh[b] for b in tr.towers)}"
+                          f"{' (Struktur nicht gefunden!)' if getattr(tr, 'tower_pick_fallback', False) else ''} "
+                          f"(Turm-Level geaendert?) -> Zuordnung ueber Einheiten")
             own = M["own"]
             hs = tk.get("hands") or []
             elx_now = tk.get("elx") or []
@@ -700,6 +814,10 @@ def main():
                         elif len(hs) == 2 and all(hs) and RESCAN[0] > M["start"]:
                             M["own"] = None
                             print("[erkennung] nach crmem-Neusuche: eigenen Spieler neu bestimmen")
+                        elif not args.from_file and wall - M.get("restarted", 0) > 30:
+                            M["restarted"] = wall
+                            RESTART[0] = True         # Zuege kommen nicht an, Spieler-Objekt evtl. alt -> crmem frisch suchen lassen
+                            print("[pruefung] Zuege kommen nicht an und kein Spieler-Wechsel erkannt -> crmem wird neu gestartet")
 
             # ---------- Laufrichtung unbekannt -> eigener Richtungs-Zug ----------
             if args.live and own not in tr.dirs and tr.hand[own] and wall - M["start"] > 6 \
@@ -733,12 +851,31 @@ def main():
                           f"  Gegner-Elixier {tr.elx(1 - own):.1f}{'' if tr.readable[1 - own] else ' (geschaetzt)'}")
                 M["opp_seen"] = seen
 
+            # ---------- Gegner-Einheiten OHNE erkannten Zug (z.B. wenn sein Elixier nicht lesbar ist) ----------
+            # [gegner]-Zeilen oben entstehen nur aus erkannten Zuegen (Elixier-Abfall/Handwechsel). Einheiten, die der
+            # Tracker sieht und dem Gegner zuordnet, aber keinem Zug, kamen bisher nie in die Anzeige.
+            if own is not None and own >= 0:
+                shown = M.setdefault("opp_units_shown", set())
+                for u in list(tr.units.values()):
+                    if u.b in shown or u.owner != 1 - own:
+                        continue
+                    shown.add(u.b)
+                    if u.play is not None:
+                        continue                         # kommt schon als Zug oben
+                    nm = CARDS.get(u.card, (f"#{u.card}" if u.card is not None else "?",))[0]
+                    print(f"t={tr.rel_t():5.1f}s  [gegner-einheit] {nm}  Wert {u.value:.1f}  "
+                          f"Gegner-Elixier {tr.elx(1 - own):.1f}{'' if tr.readable[1 - own] else ' (geschaetzt)'}")
+
             # ---------- Entscheidung ----------
             ready = tr.n >= 25 and own in tr.dirs and tr.hand[own]
             if not ready and wall - last_status > CFG["status_every_s"]:
                 why = [w for w, bad in (("Anlauf", tr.n < 25), ("Laufrichtung", own not in tr.dirs),
                                         ("eigene Hand", not tr.hand[own])) if bad]
-                print(f"  warte: eigener={own}  fehlt: {', '.join(why)}  Elixier {tk.get('elx')}")
+                n_opp = sum(1 for u in tr.units.values() if u.owner == 1 - own)
+                n_own = sum(1 for u in tr.units.values() if u.owner == own)
+                print(f"  warte: eigener={own}  fehlt: {', '.join(why)}  Elixier gelesen {tk.get('elx')}  "
+                      f"Tracker: ich {tr.elx(own):.1f}, Gegner {tr.elx(1 - own):.1f}"
+                      f"{'' if tr.readable[1 - own] else ' (geschaetzt)'}  Einheiten ich/Gegner {n_own}/{n_opp}")
                 last_status = wall
             if ready:
                 elixir = tr.elx(own)
@@ -758,7 +895,8 @@ def main():
                     names = [CARDS.get(c, (f"#{c}",))[0] for c in hand]
                     print(f"  t={tr.rel_t():5.1f}s  Elixier {elixir:4.1f}/{tr.elx(1 - own):4.1f}"
                           f"{'' if tr.readable[1 - own] else '(geschaetzt)'}  Hand {names}  "
-                          f"p={p_tick:.2f}  Wert {v:+.1f}  Tempo {tr.mult():.0f}x")
+                          f"p={p_tick:.2f}  Wert {v:+.1f}  Tempo {tr.mult():.0f}x  "
+                          f"[diag: gemessen {tr.regen / 0.35714:.2f}x, Gegner-Abzug Einheiten {tr.est_ded['einheiten']:.1f} Zuege {tr.est_ded['zuege']:.1f}]")
                     last_status = wall
                 if want and ch is not None:
                     k, c = ch["k"], ch["cell"]
@@ -812,6 +950,8 @@ def main():
                 (PROC[0] if not args.from_file else proc).terminate()
             except Exception:
                 pass
+            if not args.from_file:
+                kill_crmem()
 
 
 if __name__ == "__main__":

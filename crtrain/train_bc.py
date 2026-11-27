@@ -128,7 +128,7 @@ def main():
         if os.path.exists(args.out + "_meta.json"):
             shutil.copy(args.out + "_meta.json", os.path.join(vdir, stamp + "_meta.json"))
         print(f"alter Stand gesichert: modelle/{stamp}")
-    meta = {k: dmeta[k] for k in ("feat_dim", "n_cells", "x_bins", "y_bins", "norms", "mh_card", "extra_cards",
+    meta = {k: dmeta[k] for k in ("feat_dim", "n_cells", "x_bins", "y_bins", "norms", "extra_cards",
                                   "horizon_s", "gamma", "feature_version", "play_logit_shift", "n_spell_cells",
                                   "sim_r", "n_sim", "sim_sd", "nur_selbst") if k in dmeta}
     m = evaluate(net, D, va_idx, target)

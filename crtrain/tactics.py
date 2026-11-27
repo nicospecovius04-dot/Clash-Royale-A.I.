@@ -66,6 +66,8 @@ def candidates(tr, p, cid, pc, mask, thr, top=5):
                 out[int(c)] = "netz"
     t = KN.T(cid)
     role = card_role(cid)
+    building_card = cid // 1000000 == 27            # physisch ein Gebaeude (stationaer)
+    siege = building_card and role == "wincon"      # X-Bow/Moerser: Gebaeude-Wincon, muss NACH VORNE
     if t["spell"]:
         c, val, _ = spell_best(tr, p, cid)
         if c is not None:
@@ -84,7 +86,13 @@ def candidates(tr, p, cid, pc, mask, thr, top=5):
         if c is not None:
             out.setdefault(c, "abwehr")
     else:
-        if role in ("tank", "wincon") or t["bldg"]:
+        if siege:                                       # Belagerungsgebaeude: vorne in Turm-Reichweite, NICHT hinten
+            lxs = weaker_lane_x(tr, p)
+            for yy, xx in ((0.36, lxs), (0.33, 0.5)):
+                c = _clampcell(yy, xx, mask)
+                if c is not None:
+                    out.setdefault(c, "belagerung")
+        elif (role in ("tank", "wincon") or t["bldg"]) and not building_card:
             for xx in (0.5, 0.22, 0.78):
                 c = _clampcell(0.02, xx, mask)          # hinten anfangen (Push aufbauen)
                 if c is not None:
@@ -143,11 +151,11 @@ def pro_bonus(tr, p, cid, cell, thr, elixir, e_opp, src):
             b -= 1.0                                   # Abwehrgebaeude ohne Bedrohung = Verschwendung
         if role in ("wincon", "tank") or t["bldg"]:
             b -= 1.2 * KN.opp_counter_prob(tr, p, cid)  # Gegner hat den Konter gerade auf der Hand
-            if e_opp <= PUNISH_OPP_MAX and elixir >= PUNISH_OWN_MIN and src in ("bruecke", "tasche"):
+            if e_opp <= PUNISH_OPP_MAX and elixir >= PUNISH_OWN_MIN and src in ("bruecke", "tasche", "belagerung"):
                 b += P["punish_bonus"]                 # bestrafen
             if elixir >= 9 and src == "hinten":
                 b += 0.8                               # nicht lecken, Push hinten aufbauen
-        if tr.mult() >= 2 and src in ("bruecke", "dahinter", "tasche"):
+        if tr.mult() >= 2 and src in ("bruecke", "dahinter", "tasche", "belagerung"):
             b += 0.3                                   # doppeltes Elixier: Druck machen
     return b
 

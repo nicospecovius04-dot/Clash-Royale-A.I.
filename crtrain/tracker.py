@@ -8,6 +8,10 @@
 #   Gegner-Deck und wahrscheinliche Gegner-Hand, eigene naechste Karte, Elixier-Tempo
 #   (1x/2x/3x, gemessen), Koenig aktiv, Kronen, verschwendetes Elixier und die
 #   Spielstand-Bilanz Phi (in Elixier) fuer die Bewertung.
+#
+# v3: KEINE Einheiten-ID-Erkennung mehr (kein cid aus crmem, keine maxHP->Karte-Tabelle).
+#     Eine Einheit hat nur dann eine Karte, wenn ein Zug sie benennt (Hand-Wechsel aus dem
+#     Speicher). Alles andere bleibt card=None; der Wert kommt dann aus der maxHP.
 import math
 from collections import Counter, defaultdict
 
@@ -24,8 +28,6 @@ OUTCOME_WIN = 20.0            # Sieg/Niederlage am Ende
 CROWN_W = 4.0                 # je Krone Unterschied
 ATTACH_BEFORE, ATTACH_AFTER = 1.0, 1.8   # Sekunden: Einheiten gehoeren zu diesem Zug
 OWN_BEFORE = 2.5         # eigene Hand wird manchmal erst 1-3 s spaeter gelesen -> so lange auf den eigenen Zug warten
-USE_CID = False          # crmems 'cid' je Einheit ist unzuverlaessig (z.B. 'Furnace' fuer alles) -> aus
-
 ANYWHERE_NAMES = {"Miner", "Goblin Drill", "Goblin Barrel", "Graveyard"}   # duerfen ueberall hin
 ANYWHERE = {k for k, v in CARDS.items() if v[0] in ANYWHERE_NAMES}
 
@@ -96,24 +98,25 @@ def player_hand(tick, p):
 
 # ---- Tracker -----------------------------------------------------------------------
 class Unit:
-    __slots__ = ("b", "mh", "hp", "owner", "card", "value", "born", "yx", "first_yx", "d", "play", "ecard")
+    __slots__ = ("b", "mh", "hp", "owner", "card", "value", "born", "yx", "first_yx", "d", "play")
 
     def __init__(self, b, mh, born):
         self.b, self.mh, self.hp, self.born = b, mh, mh, born
-        self.owner = self.card = self.yx = self.first_yx = self.play = self.ecard = None
+        self.owner = self.card = self.yx = self.first_yx = self.play = None
         self.value, self.d = 0.0, 0
 
 
 class GameTracker:
-    def __init__(self, norms, mh_card=None):
+    def __init__(self, norms):
         self.norms = norms
-        self.mh_card = mh_card or {}           # gelernte Zuordnung Max-HP -> Karte (Gegner im Live-Match)
         self.t0 = self.t = None
         self.n = 0
         self.units = {}                        # b -> Unit (lebend)
         self.dead_value = [0.0, 0.0]           # nur Statistik
         # Tuerme
         self.tw_seen = Counter()
+        self.est_ded = {"einheiten": 0.0, "zuege": 0.0}   # Diagnose: was von der Gegner-Schaetzung abgezogen wurde
+        self.tw_full = {}                      # b -> beim ersten Sehen volle HP (echte Tuerme starten voll)
         self.tw_ys = defaultdict(list)
         self.towers = []
         self.tower_mh = {}
@@ -210,20 +213,19 @@ class GameTracker:
                 if e["mh"] >= 1000:
                     self.tw_seen[e["b"]] += 1
                     self.tower_mh[e["b"]] = e["mh"]
+                    self.tw_full.setdefault(e["b"], e["hp"] >= e["mh"])
                     if e.get("pos") and e["pos"][1] is not None:
                         self.tw_ys[e["b"]].append(e["pos"][1])
             if self.n == 25:
                 moved = {b for b, v in self.tw_ys.items() if max(v) - min(v) > 0.5}
                 cand = [b for b, c in self.tw_seen.items() if c >= 20]
-                if len(cand) > 6:                  # zu viele: erst die "bewegten" aussortieren (Position verrauscht!)
+                if len(cand) > 6:
                     still = [b for b in cand if b not in moved]
                     if len(still) >= 6:
                         cand = still
-                # die 6 mit den meisten Max-HP sind die Tuerme (ein Gebaeude wie X-Bow/Tesla kann auch
-                # >= 1000 HP haben und still stehen) -> danach nach Adresse sortieren (3 + 3 je Seite)
-                top = sorted(cand, key=lambda b: -self.tower_mh.get(b, 0))[:6]
+                top = self._pick_towers(cand)
                 self.towers = sorted(top, key=lambda b: int(b, 16))
-                for b in self.towers:          # Spur direkt aus der Position, falls vorhanden
+                for b in self.towers:
                     yx = unit_coords(emap.get(b, {}), self.norms) if b in emap else None
                     if yx:
                         self.lane_votes[b]["lo" if yx[1] < 0.5 else "hi"] += 5
@@ -233,10 +235,10 @@ class GameTracker:
             half0 = {b: (0 if i < 3 else 1) for i, b in enumerate(self.towers)}
             other_here = any(b in emap for b in self.towers if half0[b] != g)
             if not other_here:
-                self.pending_kill = None       # andere Seite auch weg -> Aufraeumen am Ende
+                self.pending_kill = None
                 self.ended = True
             elif self.t - t0 >= 3000:
-                self.pending_kill = None       # andere Seite steht weiter -> Koenig ist gefallen
+                self.pending_kill = None
                 for b in self.towers:
                     if half0[b] == g:
                         self.tower_hp[b] = 0
@@ -250,9 +252,6 @@ class GameTracker:
             elif self.tower_hp.get(b, 1) > 0 and b not in self.destroyed and not getattr(self, "pending_kill", None):
                 gone.append(b)
         if gone and not getattr(self, "ended", False):
-            # Zerstoert zaehlt nur, wenn der Turm vorher wirklich fast leer war (<= 25 % HP). Am Match-Ende
-            # raeumt das Spiel Tuerme mit voller HP weg -> das ist kein Zerstoeren. Faellt ein Koenig
-            # (fast leer), gehen die Prinzessinnen seiner Seite mit -> alle 3 zerstoert, Match vorbei.
             half = {b: (0 if i < 3 else 1) for i, b in enumerate(self.towers)}
             kings = {}
             for b in self.towers:
@@ -261,8 +260,6 @@ class GameTracker:
                     kings[g] = b
             frac = {b: self.tower_hp.get(b, 0) / max(1, self.tower_mh.get(b, 1)) for b in gone}
             king_fall = [g for g, k in kings.items() if k in gone and frac[k] <= 0.25]
-            # Koenig mit mehr HP weg (Ticks fehlten kurz vor Schluss): nur EINE Seite verschwindet, die andere
-            # steht noch -> wahrscheinlich doch gefallen. Erst bestaetigen, wenn die andere Seite 3 s stehen bleibt.
             for g, k in kings.items():
                 if k in gone and g not in king_fall and not getattr(self, "pending_kill", None):
                     other = [b for b in self.towers if half[b] != g]
@@ -279,10 +276,40 @@ class GameTracker:
                 if b in self.destroyed:
                     continue
                 if b not in kings.values() and frac[b] <= 0.25:
-                    self.tower_hp[b] = 0       # Prinzessin fiel
+                    self.tower_hp[b] = 0
                     self.destroyed.add(b)
                 else:
-                    self.ended = True          # mit HP verschwunden = Aufraeumen am Ende
+                    self.ended = True
+
+    def _pick_towers(self, cand):
+        """6 Tuerme aus den Kandidaten waehlen. Struktur: 2 Koenige (die zwei groessten Max-HP) und
+        2 Prinzessinnen-PAARE gleicher Max-HP. Einzelne grosse Werte (alte Einheiten-Reste im Speicher,
+        z.B. Log/X-Bow) passen nicht in ein Paar und fallen raus. Echte Tuerme starten mit voller HP."""
+        by = sorted(cand, key=lambda b: -self.tower_mh.get(b, 0))
+        if len(by) <= 6:
+            rest = Counter(self.tower_mh.get(b, 0) for b in by[2:])
+            if len(by) < 6 or any(c % 2 for c in rest.values()):
+                self.tower_pick_fallback = True        # keine 2 Prinzessinnen-Paare -> evtl. falsche "Tuerme"
+            return by[:6]
+        full = [b for b in by if self.tw_full.get(b)]
+        pool = full if len(full) >= 6 else by
+        kings = pool[:2]
+        kmin = min(self.tower_mh.get(b, 0) for b in kings)
+        groups = defaultdict(list)
+        for b in pool[2:]:
+            groups[self.tower_mh.get(b, 0)].append(b)
+        pr = []
+        for mh in sorted(groups, reverse=True):
+            if mh >= kmin:
+                continue
+            n = min(len(groups[mh]) // 2 * 2, 4 - len(pr))
+            pr += groups[mh][:n]
+            if len(pr) >= 4:
+                break
+        if len(pr) == 4:
+            return kings + pr
+        self.tower_pick_fallback = True        # Struktur nicht gefunden -> altes Verhalten
+        return pool[:6]
 
     def _tower_votes(self, emap):
         if not self.towers:
@@ -312,13 +339,13 @@ class GameTracker:
         own = self.own if self.own is not None else self.own_hint
         if self.own_tower_mh and own is not None and own >= 0:
             mine = [b for b in T if self.tower_mh.get(b) in self.own_tower_mh]
-            if len(mine) == 3:                  # eindeutig: eigene Tuerme an ihrem Max-HP erkannt
+            if len(mine) == 3:
                 self.tower_side = {b: (own if b in mine else 1 - own) for b in T}
                 for b in T:
                     if self.lane_votes[b]:
                         self.tower_lane[b] = self.lane_votes[b].most_common(1)[0][0]
                 return
-        if len(T) == 6:                         # 3 + 3 am Stueck angelegt
+        if len(T) == 6:
             A, B = T[:3], T[3:]
             sc = sum(self.tower_votes[b][0] - self.tower_votes[b][1] for b in A) \
                 - sum(self.tower_votes[b][0] - self.tower_votes[b][1] for b in B)
@@ -347,7 +374,7 @@ class GameTracker:
             left = (lane == "lo") if dirp > 0 else (lane == "hi")
             out["L" if left else "R"] = b
         rest = [b for b in pr if b not in out.values()]
-        for key in ("L", "R"):                  # Spur unbekannt: nach Adresse auffuellen
+        for key in ("L", "R"):
             if key not in out and rest:
                 out[key] = rest.pop(0)
         return out
@@ -392,13 +419,12 @@ class GameTracker:
             v = elx[p] if p < len(elx) else None
             if v is None or v < 0 or v > 10:
                 if (p >= len(elx) or v is None or v < 0) and self.readable[p]:
-                    self.readable[p] = False       # Objekt fehlt gerade -> ab hier mitzaehlen
+                    self.readable[p] = False
                     if self.elx_read[p] is not None:
                         self.elx_est[p] = float(self.elx_read[p])
                 continue
             prev = self.elx_read[p]
             self.elx_read[p] = v
-            # klebt auf 0, waehrend der andere sich bewegt -> nicht lesbar (alte Objekte / Trainings-KI)
             if v == 0:
                 self.zero_since[p] = self.zero_since[p] or self.t
                 if (self.t - self.zero_since[p]) > 10000 and self.n > 50:
@@ -408,8 +434,7 @@ class GameTracker:
             else:
                 self.zero_since[p] = None
                 if not self.readable[p] and p < len(elx):
-                    self.readable[p] = True       # bewegt sich wieder
-            # Tempo messen: +1-Schritte
+                    self.readable[p] = True
             if prev is not None and v == prev + 1:
                 lt = self.last_inc[p]
                 if lt is not None:
@@ -422,7 +447,7 @@ class GameTracker:
                             self.regen = 1.0 / g
                 self.last_inc[p] = self.t
             elif prev is not None and v < prev:
-                self.last_inc[p] = self.t        # nach einem Zug neu messen
+                self.last_inc[p] = self.t
 
     # ---------- Haende und Zuege ----------
     def _hands_and_plays(self, tk):
@@ -448,7 +473,7 @@ class GameTracker:
             elif not h and self.readable[p] and p < len(elx) and p < len(pelx):
                 a, b = pelx[p], elx[p]
                 if a is not None and b is not None and 0 <= b < a:
-                    cost = a - b              # Zug ohne lesbare Hand (Karte spaeter ueber Einheiten)
+                    cost = a - b
             if cost is not None or card is not None:
                 self._new_play(p, card, cost or 0, inferred=False)
 
@@ -464,8 +489,8 @@ class GameTracker:
                 self.deck[p].append(card)
         if not self.readable[p]:
             self.elx_est[p] = max(0.0, self.elx_est[p] - (cost or 0))
+            self.est_ded["zuege"] += (cost or 0)
         self.last_opp_play[p] = pl
-        # frische Einheiten aus dem Puffer (erschienen kurz vor der Hand-Aenderung)
         for u in list(self.new_buffer):
             own = self.own if self.own is not None else self.own_hint
             win = OWN_BEFORE if (own is not None and p == own) else ATTACH_BEFORE
@@ -489,8 +514,7 @@ class GameTracker:
         return own is not None and own >= 0 and bool(self.hand.get(own))
 
     def _full(self, pl):
-        """hat der Zug schon so viele Einheiten, wie die Karte bringt? (verhindert, dass gleichzeitig
-        erscheinende GEGNER-Einheiten an einen eigenen Zug geklebt werden)"""
+        """hat der Zug schon so viele Einheiten, wie die Karte bringt?"""
         if pl["card"] is None:
             return False
         n = _KN.COUNT.get(CARDS[pl["card"]][0], 1) if pl["card"] in CARDS else 1
@@ -500,15 +524,7 @@ class GameTracker:
         pl["units"].append(u.b)
         u.play = pl
         u.owner = pl["p"]
-        if pl["card"] is None and u.ecard is not None:
-            pl["card"] = u.ecard                   # Zug ohne lesbare Hand: Karte aus dem Speicher
-            if card_cost(u.ecard) is not None and not pl["cost"]:
-                pl["cost"] = card_cost(u.ecard)
-            self.played[pl["p"]].append(u.ecard)
-            self.last_played[pl["p"]][u.ecard] = pl["t"]
-            if u.ecard not in self.deck[pl["p"]]:
-                self.deck[pl["p"]].append(u.ecard)
-        u.card = pl["card"] if pl["card"] is not None else u.ecard
+        u.card = pl["card"]
         n = len(pl["units"])
         for b in pl["units"]:
             if b in self.units:
@@ -526,7 +542,6 @@ class GameTracker:
                 self.dirs[p] = d
                 self.dirs.setdefault(1 - p, -d)
         if 0 in self.dirs and 1 in self.dirs and self.dirs[0] == self.dirs[1]:
-            # widerspruechlich -> der mit mehr Stimmen gewinnt
             a = sum(self.dir_votes[0].values()); b = sum(self.dir_votes[1].values())
             if a >= b:
                 self.dirs[1] = -self.dirs[0]
@@ -534,8 +549,7 @@ class GameTracker:
                 self.dirs[0] = -self.dirs[1]
 
     def preset(self, tower_side, tower_lane, dirs):
-        """Ergebnis eines ersten Durchlaufs fest vorgeben (keine Spruenge in der Bilanz,
-        wenn die Turm-Zuordnung erst mitten im Match klar wird)"""
+        """Ergebnis eines ersten Durchlaufs fest vorgeben"""
         self.tower_side = dict(tower_side)
         self.tower_lane = dict(tower_lane)
         self._fixed = True
@@ -566,13 +580,6 @@ class GameTracker:
                 self.units[b] = u
                 self.new_buffer.append(u)
             u.hp = e["hp"]
-            if USE_CID and u.card is None and e.get("cid") is not None:
-                try:
-                    ci = int(e["cid"])
-                    if ci in CARDS or 26000000 <= ci < 29000000:
-                        u.ecard = ci               # Karte direkt aus dem Speicher (collect "cid")
-                except (TypeError, ValueError):
-                    pass
             yx = unit_coords(e, self.norms)
             if yx is not None:
                 u.yx = yx
@@ -600,7 +607,7 @@ class GameTracker:
         now = self.t
         for u in list(self.new_buffer):
             if u not in self.new_buffer:
-                continue                       # inzwischen von einem anderen Zug mitgenommen
+                continue
             age = (now - u.born) / 1000.0
             cands = [pl for pl in self.open_plays if -ATTACH_BEFORE <= (u.born - pl["t"]) / 1000.0 <= ATTACH_AFTER
                      and self._fits(u, pl["p"], pl["card"]) and not self._full(pl)]
@@ -610,7 +617,6 @@ class GameTracker:
                 if u in self.new_buffer:
                     self.new_buffer.remove(u)
             elif age > (OWN_BEFORE + 0.4 if self._own_known() else ATTACH_BEFORE + 0.4):
-                # kein Zug dazu: Nachkomme (Huetten-Goblin, Golemite ...) oder Zug ohne lesbare Daten
                 if u in self.new_buffer:
                     self.new_buffer.remove(u)
                 self._orphan(u)
@@ -625,23 +631,18 @@ class GameTracker:
         u.value = u.mh * k
         own = self.own if self.own is not None else self.own_hint
         if u.owner is None and own is not None and own >= 0 and self.hand.get(own):
-            # eigenes Match mit lesbarer eigener Hand: jeder eigene Zug ist bekannt -> eine Einheit ohne
-            # eigenen Zug gehoert dem Gegner (sicherer als Laufrichtung/Positionen)
             u.owner = 1 - own
         if u.owner is None and u.d and self.dirs:
             inv = {v: k2 for k2, v in self.dirs.items()}
             u.owner = inv.get(u.d)
-        # Zug eines Spielers ohne lesbare Hand/Elixier (Gegner im Live-Match): ueber Max-HP schaetzen
-        if u.card is None and u.ecard is not None:
-            u.card = u.ecard
-        own = self.own if self.own is not None else self.own_hint
-        hand_unreliable = player_hand(getattr(self, "_prev_tick", {}) or {}, u.owner) is None or \
-            (own is not None and u.owner == 1 - own)     # Gegner-Hand im eigenen Match: oft altes Objekt
-        if u.owner is not None and not self.readable[u.owner] and hand_unreliable:
-            guess = u.ecard if u.ecard is not None else self.mh_card.get(str(u.mh))
-            if guess is not None and (self.t - (self.last_opp_play[u.owner] or {"t": -1e9})["t"]) / 1000.0 > 1.0:
-                pl = self._new_play(u.owner, int(guess), card_cost(int(guess)) or 0, inferred=True)
-                self._attach(u, pl)
+        # Gegner-Elixier schaetzen: ist seine Hand/sein Elixier nicht lesbar, kennt der Tracker seine Zuege
+        # sonst nie -> Schaetzung stieg immer auf 10. Jede nicht zuordenbare gegnerische Einheit kostet
+        # ihren Wert (Naeherung: Wert ~ Elixier). Zauber (keine Einheit) und Kinder-Einheiten (Golem-Splitter,
+        # Skelette aus Gebaeuden) bleiben dabei falsch.
+        if (u.owner in (0, 1) and own is not None and own >= 0 and u.owner != own
+                and not self.readable[u.owner] and u.value > 0):
+            self.elx_est[u.owner] = max(0.0, self.elx_est[u.owner] - u.value)
+            self.est_ded["einheiten"] += u.value
 
     # ---------- Wissen ueber Karten ----------
     def likely_hand(self, p):
