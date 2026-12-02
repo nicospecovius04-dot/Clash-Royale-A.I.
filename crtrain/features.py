@@ -4,6 +4,10 @@
 #     Bestrafungs-Fenster, Konter des Gegners im Zyklus; dazu Zug-Merkmale fuer den Zugbewerter.
 # Perspektive immer eines Spielers p: y 0 = eigene Grundlinie, 1 = gegnerische,
 # x 0 = links, 1 = rechts (aus Sicht von p).
+# v4.1 (2026-12-02): Gegner-Tuerme NICHT mehr links/rechts vertauscht. Seit tracker v4h wird x nicht
+#     gespiegelt -> Turm "L" ist fuer BEIDE Spieler die Bildschirm-linke Seite. Betrifft: Turm-Merkmale,
+#     Gegner-Turm in den Zug-Merkmalen und die erlaubte "Tasche" nach zerstoertem Prinzessinnenturm
+#     (vorher auf der falschen Seite erlaubt -> Tipp wurde vom Spiel abgelehnt).
 import math
 import numpy as np
 
@@ -87,8 +91,7 @@ def featurize(tr, p):
     # Tuerme: eigene L/R/K, gegnerische L/R/K (links/rechts aus Sicht von p)
     for s in (p, o):
         tw = tr.towers_of(s)
-        # gegnerische Tuerme: "links" aus Sicht von p = rechts aus Sicht des Gegners
-        keys = ("L", "R") if s == p else ("R", "L")
+        keys = ("L", "R")                       # v4.1: L/R = Bildschirm-Seite fuer beide Spieler
         f += [tr.tower_frac(tw.get(keys[0])), tr.tower_frac(tw.get(keys[1])), tr.tower_frac(tw.get("K")),
               1.0 if tr.king_active(s) else 0.0, tr.crowns(s) / 3.0]
     # Einheiten
@@ -200,7 +203,7 @@ def action_feats(tr, p, cid, cell, thr=None):
                 if yx and (yx[1] < 0.5) == (x < 0.5):
                     lane_o += u.value
     tw = tr.towers_of(1 - p)
-    opp_tower = tr.tower_frac(tw.get("R" if x < 0.5 else "L"))
+    opp_tower = tr.tower_frac(tw.get("L" if x < 0.5 else "R"))      # v4.1: gleiche Bildschirm-Seite
     f += [lane_e / 10.0, lane_o / 10.0, opp_tower]
     f += [y - 0.5]
     assert len(f) == AF_DIM, (len(f), AF_DIM)
@@ -228,9 +231,9 @@ def placement_mask(tr, p, cid):
         return m.reshape(-1)
     m[:TROOP_MAX_YB + 1, :] = True
     tw = tr.towers_of(1 - p)
-    # gegnerischer Turm "R" aus Sicht des Gegners steht aus Sicht von p links
-    if tw.get("R") and tr.tower_frac(tw["R"]) <= 0:
-        m[TROOP_MAX_YB + 2:TROOP_MAX_YB + 5, :4] = True
+    # v4.1: gegnerischer Turm "L" steht auf der Bildschirm-linken Seite (x nicht gespiegelt)
     if tw.get("L") and tr.tower_frac(tw["L"]) <= 0:
+        m[TROOP_MAX_YB + 2:TROOP_MAX_YB + 5, :4] = True
+    if tw.get("R") and tr.tower_frac(tw["R"]) <= 0:
         m[TROOP_MAX_YB + 2:TROOP_MAX_YB + 5, 5:] = True
     return m.reshape(-1)

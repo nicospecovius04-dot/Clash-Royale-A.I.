@@ -1,0 +1,73 @@
+{
+ "source": "hp_tabelle.py v2",
+ "episodes": 225,
+ "plays": 4325,
+ "mh": {
+  "119": {
+   "card": 26000010,
+   "name": "Skeletons",
+   "n": 826,
+   "share_of_card_plays": 0.922
+  },
+  "442": {
+   "card": 26000001,
+   "name": "Archers",
+   "n": 650,
+   "share_of_card_plays": 0.869
+  },
+  "846": {
+   "card": 27000009,
+   "name": "Tombstone",
+   "n": 3,
+   "share_of_card_plays": 1.0
+  },
+  "850": {
+   "card": 26000056,
+   "name": "Skeleton Barrel",
+   "n": 3,
+   "share_of_card_plays": 1.0
+  },
+  "955": {
+   "card": 26000014,
+   "name": "Musketeer",
+   "n": 25,
+   "share_of_card_plays": 0.694
+  },
+  "1525": {
+   "card": 26000050,
+   "name": "Royal Ghost",
+   "n": 26,
+   "share_of_card_plays": 0.591
+  },
+  "1718": {
+   "card": 27000006,
+   "name": "Tesla",
+   "n": 235,
+   "share_of_card_plays": 0.589
+  },
+  "1813": {
+   "card": 27000002,
+   "name": "Mortar",
+   "n": 15,
+   "share_of_card_plays": 0.556
+  },
+  "2556": {
+   "card": 27000008,
+   "name": "X-Bow",
+   "n": 226,
+   "share_of_card_plays": 0.646
+  },
+  "2822": {
+   "card": 26000000,
+   "name": "Knight",
+   "n": 506,
+   "share_of_card_plays": 0.631
+  },
+  "2979": {
+   "card": 26000065,
+   "name": "Mighty Miner",
+   "n": 25,
+   "share_of_card_plays": 0.641
+  }
+ }
+}

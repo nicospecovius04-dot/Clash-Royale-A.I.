@@ -5,6 +5,10 @@
 # (Stufen statt Schadenszahlen): sie dienen als Startwissen und als Merkmale,
 # das Netz und der Zugbewerter lernen die echten Auswirkungen aus den Matches dazu.
 # Alles Anpassbare steht in diesem einen File.
+#
+# v2 (2026-12-02): Gegner-Tuerme im Zauber-Wert auf die v4h-Perspektive umgestellt (x wird NICHT
+#     gespiegelt: Gegner-"L" = Bildschirm links = x ~0.19, vorher faelschlich 0.81). Zauber-Wert
+#     kann Einheiten um `lead` Sekunden vorausrechnen (gemessene Laufgeschwindigkeit aus tp).
 import math
 import numpy as np
 
@@ -167,7 +171,7 @@ def _in_area(area, cy, cx, y, x):
     return dx * dx + dy * dy <= r * r
 
 
-def spell_value(tr, p, cid, cy, cx):
+def spell_value(tr, p, cid, cy, cx, lead=0.0):
     """Elixier-Wert eines Zaubers an (cy, cx) aus Sicht von p: getroffener gegnerischer Wert
     (sicher getoetet = voll, sonst Anteil) + Turmtreffer - eigene Einheiten im Bereich (Freundbeschuss
     gibt es nicht, aber verschwendet). -> (wert, getoetet_n)"""
@@ -180,7 +184,7 @@ def spell_value(tr, p, cid, cy, cx):
     for u in tr.units.values():
         if u.owner != 1 - p:
             continue
-        yx = tr.yx_of(u, p)
+        yx = tr.yx_ahead(u, p, lead) if lead > 0 else tr.yx_of(u, p)
         if yx is None or not _in_area(area, cy, cx, yx[0], yx[1]):
             continue
         t = T(u.card) if u.card is not None else None
@@ -197,8 +201,8 @@ def spell_value(tr, p, cid, cy, cx):
     # Turmtreffer: gegnerische Tuerme aus Sicht von p (Lage grob aus dem Feld-Raster)
     if True:
         tw = tr.towers_of(1 - p)
-        for key, (ty, tx) in (("L", (0.81, 0.81)), ("R", (0.81, 0.19)), ("K", (0.92, 0.5))):
-            # Gegner-"L" (aus seiner Sicht links) steht aus unserer Sicht rechts
+        for key, (ty, tx) in (("L", (0.81, 0.19)), ("R", (0.81, 0.81)), ("K", (0.92, 0.5))):
+            # v2: L/R = Bildschirm-Seite, fuer beide Spieler gleich (tracker v4h: x nicht gespiegelt)
             b = tw.get(key)
             if b is None or tr.tower_frac(b) <= 0:
                 continue
@@ -211,14 +215,15 @@ def spell_value(tr, p, cid, cy, cx):
     return val, kills
 
 
-def best_spell_cell(tr, p, cid, mask, cell_center, n_cells):
-    """beste Zelle fuer Zauber cid -> (zelle, wert, getoetet) oder (None, 0, 0)"""
+def best_spell_cell(tr, p, cid, mask, cell_center, n_cells, lead=0.0):
+    """beste Zelle fuer Zauber cid -> (zelle, wert, getoetet) oder (None, 0, 0).
+    lead > 0: Einheiten an der Stelle, an der sie in `lead` Sekunden stehen (nur live, nicht im Training)"""
     best = (None, 0.0, 0)
     for c in range(n_cells):
         if not mask[c]:
             continue
         cy, cx = cell_center(c)
-        v, k = spell_value(tr, p, cid, cy, cx)
+        v, k = spell_value(tr, p, cid, cy, cx, lead)
         if v > best[1]:
             best = (c, v, k)
     return best

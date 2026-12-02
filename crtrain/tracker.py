@@ -9,9 +9,23 @@
 #   (1x/2x/3x, gemessen), Koenig aktiv, Kronen, verschwendetes Elixier und die
 #   Spielstand-Bilanz Phi (in Elixier) fuer die Bewertung.
 #
-# v3: KEINE Einheiten-ID-Erkennung mehr (kein cid aus crmem, keine maxHP->Karte-Tabelle).
-#     Eine Einheit hat nur dann eine Karte, wenn ein Zug sie benennt (Hand-Wechsel aus dem
-#     Speicher). Alles andere bleibt card=None; der Wert kommt dann aus der maxHP.
+# v3: KEINE Einheiten-ID-Erkennung aus crmem (kein cid).
+# v4i: Geschwindigkeit je Einheit aus aufeinanderfolgenden tp-Werten (u.v, normiert/s, Roh-Richtung),
+#      yx_ahead() = Position in s Sekunden aus Sicht von p. Zuege merken den Geburtszeitpunkt ihrer
+#      ersten Einheit (born0) -> play.py misst damit die echte Verzoegerung Tipp -> Einheit.
+# v4h: Sicht eines Spielers spiegelt nur y, nicht x (gemessen). L/R der Tuerme = Bildschirm-links/rechts.
+# v4g: Laufrichtung direkt aus der Position des eigenen Koenigsturms (tp + eigene_tuerme.json).
+# v4f: Position + Laufrichtung aus "tp"/"td" (crmem v46h), alte "pos"-Layouts nur noch fuer alte Aufnahmen.
+# v4e: HP-Tabelle aus (USE_HP_TABLE). Gegner-Einheiten: nur Max-HP/HP + Wert aus der Max-HP, keine Karte.
+# v4d: Gegner-Elixier wird nicht mehr geschaetzt: unlesbar -> fester Wert 5 (OPP_ELX_ESTIMATE).
+#      Eigenes Elixier unveraendert (gelesen, sonst aus den eigenen Zuegen geschaetzt).
+# v4c: Gegner-Elixier: Abzug je Zug statt je Einheit, Kinder-Einheiten (Golemites, Grabstein ...)
+#      ziehen nichts ab, unbekannte Karten hoechstens 9.
+# v4b: Einheit ohne Zug gehoert nur dann dem Gegner, wenn ihre Karte nicht aus dem eigenen Deck
+#      stammt bzw. sie nicht auf der eigenen Haelfte auftauchte.
+# v4: Karte per Max-HP aus einheiten_hp.json (gebaut von hp_tabelle.py aus den EIGENEN Aufnahmen:
+#     nur Max-HP-Werte, die dort eindeutig einer Karte gehoerten). Ein Zug mit bekannter Karte
+#     (Hand-Wechsel) hat Vorrang. Unbekannte Max-HP -> card=None, Wert wie bisher aus der maxHP.
 import math
 from collections import Counter, defaultdict
 
@@ -21,6 +35,10 @@ import knowledge as _KN
 # ---- Parameter (Elixier-Einheiten) -------------------------------------------------
 BASE_REGEN = 1 / 2.8          # 1 Elixier pro 2.8 s bei normalem Tempo
 START_ELIXIR = 5.0
+OPP_ELX_ESTIMATE = False      # v4d: Gegner-Elixier NICHT schaetzen (zu ungenau); True = alte Schaetzung
+OPP_ELX_UNKNOWN = 5.0         # fester, neutraler Wert, solange das Gegner-Elixier nicht lesbar ist
+ZERO_FLIP_MS, ZERO_FLIP_N = 4000, 20   # Spieler steht so lange auf Elixier 0 -> Wert gilt als nicht lesbar, Schaetzung statt dessen
+                                       # (frueher 10 s / 50 Ticks: so lange galt der Gegner der Trainings-KI als 'Elixier 0')
 W_PRINCESS, W_KING = 10.0, 20.0
 KING_ACTIVE_W = 3.0           # aktiver gegnerischer Koenig = schlechter fuer uns
 THREAT_K = 0.25               # Einheit an der gegnerischen Grundlinie zaehlt 1.25x
@@ -45,6 +63,24 @@ def card_role(cid):
 import json as _json, os as _os
 
 
+def load_unit_hp():
+    """einheiten_hp.json: {"mh": {"<maxHP>": {"card": id, ...}}} -> {maxHP: Karten-ID}"""
+    p = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "einheiten_hp.json")
+    try:
+        d = _json.load(open(p, encoding="utf-8"))["mh"]
+        return {int(k): int(v["card"]) for k, v in d.items()}
+    except Exception:
+        return {}
+
+
+USE_HP_TABLE = False          # v4e: Gegner-Karten NICHT per Max-HP raten (ID ist nicht lesbar) -> card=None
+UNIT_HP = load_unit_hp() if USE_HP_TABLE else {}
+
+
+def card_by_hp(mh):
+    return UNIT_HP.get(int(mh)) if (USE_HP_TABLE and mh) else None
+
+
 def load_own_tower_mh():
     """eigene_tuerme.json: {"mh": [Koenig-HP, Prinzessin-HP]} -- deine Tuerme haben feste Max-HP
     (Turm-Level). Damit ist 'welche Tuerme sind meine' in eigenen Matches eindeutig."""
@@ -64,8 +100,17 @@ def _clip(v):
     return 0.0 if v < 0 else 1.0 if v > 1 else v
 
 
+# v4f: direkte Position aus crmem v46h ("tp" = [x, y] in Spiel-Einheiten). Feldgroesse 18000 x 32000,
+# an den Tuermen bestaetigt (2026-12-02, versionName 17.456.261206): Koenige (9000, 3000) / (9000, 29000),
+# Prinzessinnen (3500|14500, 6500) und (3500|14500, 25500) -> exakt symmetrisch um (9000, 16000).
+ARENA_X, ARENA_Y = 18000.0, 32000.0
+
+
 def unit_coords(e, norms):
     """Roh-Position -> (y, x) normiert 0..1 in ROH-Richtung, oder None"""
+    tp = e.get("tp")
+    if tp and len(tp) == 2:
+        return _clip(tp[1] / ARENA_Y), _clip(tp[0] / ARENA_X)
     pos = e.get("pos")
     if not pos or pos[1] is None:
         return None
@@ -86,7 +131,9 @@ def unit_coords(e, norms):
 def persp(yx, dirp):
     """Roh-normiert -> Sicht eines Spielers: y 0 = eigene Grundlinie, 1 = gegnerische"""
     y, x = yx
-    return (y, x) if dirp > 0 else (1.0 - y, 1.0 - x)
+    # v4h: nur y spiegeln, x bleibt -- gemessen mit pos_check (2026-12-02, eigene Laufrichtung -1):
+    # x mit Spiegelung Median 0.695 daneben, ohne Spiegelung 0.028 (Tipp-Ziel vs. gesehene Position).
+    return (y, x) if dirp > 0 else (1.0 - y, x)
 
 
 def player_hand(tick, p):
@@ -96,14 +143,43 @@ def player_hand(tick, p):
     return tick.get("hand") if tick.get("own") == p else None
 
 
+# v4i: Geschwindigkeit aus tp. Truppen laufen grob 0.5..2 Kacheln/s (500..2000 Einheiten/s); alles ueber
+# VEL_MAX_UPS ist ein Sprung (Objekt neu belegt, Teleport) und setzt die Messung zurueck.
+VEL_MAX_UPS = 6000.0          # Einheiten pro Sekunde
+VEL_MIN_DT = 0.08             # s: kuerzere Abstaende ignorieren (Rauschen)
+VEL_ALPHA = 0.5               # Glaettung (0..1, hoeher = schneller)
+LEAD_MAX_S = 3.0              # weiter wird nicht vorausgerechnet
+
+
+def _vel_update(u, tp, t_ms):
+    """u.v aus dem neuen tp ([x, y] Spiel-Einheiten) nachfuehren"""
+    if u.tp_last is not None and u.tp_t is not None:
+        dt = (t_ms - u.tp_t) / 1000.0
+        if dt < VEL_MIN_DT:
+            return
+        dx, dy = tp[0] - u.tp_last[0], tp[1] - u.tp_last[1]
+        if math.hypot(dx, dy) / dt > VEL_MAX_UPS or dt > 2.0:
+            u.v = None                                 # Sprung oder Luecke -> neu anfangen
+        else:
+            vy, vx = dy / ARENA_Y / dt, dx / ARENA_X / dt
+            if u.v is None:
+                u.v = (vy, vx)
+            else:
+                u.v = (u.v[0] + VEL_ALPHA * (vy - u.v[0]), u.v[1] + VEL_ALPHA * (vx - u.v[1]))
+    u.tp_last, u.tp_t = (tp[0], tp[1]), t_ms
+
+
 # ---- Tracker -----------------------------------------------------------------------
 class Unit:
-    __slots__ = ("b", "mh", "hp", "owner", "card", "value", "born", "yx", "first_yx", "d", "play")
+    __slots__ = ("b", "mh", "hp", "owner", "card", "value", "born", "yx", "first_yx", "d", "play",
+                 "v", "tp_last", "tp_t")
 
     def __init__(self, b, mh, born):
         self.b, self.mh, self.hp, self.born = b, mh, mh, born
         self.owner = self.card = self.yx = self.first_yx = self.play = None
         self.value, self.d = 0.0, 0
+        self.v = None                          # v4i: (vy, vx) normiert pro Sekunde, Roh-Richtung; None = unbekannt
+        self.tp_last = self.tp_t = None
 
 
 class GameTracker:
@@ -115,7 +191,9 @@ class GameTracker:
         self.dead_value = [0.0, 0.0]           # nur Statistik
         # Tuerme
         self.tw_seen = Counter()
-        self.est_ded = {"einheiten": 0.0, "zuege": 0.0}   # Diagnose: was von der Gegner-Schaetzung abgezogen wurde
+        self.est_ded = {"einheiten": 0.0, "zuege": 0.0, "kinder": 0.0}   # Diagnose: Abzuege der Gegner-Schaetzung
+        self.opp_groups = []                   # v4c: (t, yx, Spieler) je erkanntem Gegner-"Zug" aus Einheiten
+        self.recent_dead = []                  # v4c: (t, Besitzer, yx) kuerzlich gestorbener Einheiten
         self.tw_full = {}                      # b -> beim ersten Sehen volle HP (echte Tuerme starten voll)
         self.tw_ys = defaultdict(list)
         self.towers = []
@@ -166,13 +244,37 @@ class GameTracker:
     def elx(self, p):
         if p < 2 and self.readable[p] and self.elx_read[p] is not None:
             return float(self.elx_read[p])
+        own = self.own if self.own is not None else self.own_hint
+        if not OPP_ELX_ESTIMATE and own is not None and own >= 0 and p != own:
+            return OPP_ELX_UNKNOWN                     # v4d: Gegner-Elixier nicht lesbar -> fester Wert, keine Schaetzung
         return max(0.0, min(10.0, self.elx_est[p]))
+
+    def elx_known(self, p):
+        """True = echter gelesener Wert (nicht geschaetzt, nicht Platzhalter)"""
+        return p < 2 and self.readable[p] and self.elx_read[p] is not None
 
     def yx_of(self, u, p):
         """Position einer Einheit aus Sicht von p, oder None"""
         if u.yx is None or p not in self.dirs:
             return None
         return persp(u.yx, self.dirs[p])
+
+    def yx_ahead(self, u, p, s):
+        """v4i: Position aus Sicht von p in s Sekunden (gemessene Geschwindigkeit, geradeaus).
+        Ohne Messung = aktuelle Position."""
+        if u.yx is None or p not in self.dirs:
+            return None
+        y, x = u.yx
+        if u.v is not None and s > 0:
+            s = min(s, LEAD_MAX_S)
+            y, x = _clip(y + u.v[0] * s), _clip(x + u.v[1] * s)
+        return persp((y, x), self.dirs[p])
+
+    def speed_tiles(self, u):
+        """v4i: gemessene Geschwindigkeit in Kacheln/s (1 Kachel = 1000 Einheiten), oder None"""
+        if u.v is None:
+            return None
+        return math.hypot(u.v[0] * ARENA_Y, u.v[1] * ARENA_X) / 1000.0
 
     def progress(self, u):
         """0 = eigene Grundlinie des Besitzers, 1 = gegnerische Grundlinie"""
@@ -195,15 +297,16 @@ class GameTracker:
         if tk.get("own") is not None and tk.get("own") >= 0:
             self.own_hint = tk["own"]
         self._towers(ents, emap)
+        self._dirs_from_towers(emap)
         self._elixir(tk.get("elx") or [], dt)
         self._hands_and_plays(tk)
         self._units(ents, emap)
         self._tower_votes(emap)
         for p in (0, 1):
             if self.elx(p) >= 10 - 1e-6:
-                self.leak[p] += dt * self.regen
+                self.leak[p] += dt * BASE_REGEN * self.mult()
             if not self.readable[p]:
-                self.elx_est[p] = min(10.0, self.elx_est[p] + dt * self.regen)
+                self.elx_est[p] = min(10.0, self.elx_est[p] + dt * BASE_REGEN * self.mult())
         self._prev_tick = tk
 
     # ---------- Tuerme ----------
@@ -333,6 +436,20 @@ class GameTracker:
         if self.n % 25 == 0 and not getattr(self, "_fixed", False):
             self._assign_towers()
 
+    def _dirs_from_towers(self, emap):
+        """v4g: Laufrichtung sofort aus der Turm-Position (tp): eigener Koenig (Max-HP aus eigene_tuerme.json)
+        unten (y < Mitte) -> eigene Einheiten laufen nach oben (+1). Ohne Richtungs-Zuege, ohne Warten."""
+        own = self.own if self.own is not None else self.own_hint
+        if own is None or own < 0 or own in self.dirs or not self.own_tower_mh:
+            return
+        kings = [e for e in emap.values() if e.get("tp") and e["mh"] == max(self.own_tower_mh)]
+        if len(kings) != 1:
+            return                                     # nicht eindeutig (z.B. beide Koenige gleiches Level)
+        d = 1 if kings[0]["tp"][1] < ARENA_Y / 2 else -1
+        self.dirs[own] = d
+        self.dirs[1 - own] = -d
+        self.dir_votes[own][d] += 50
+
     def _assign_towers(self):
         T = self.towers
         side = {}
@@ -371,7 +488,7 @@ class GameTracker:
             lane = self.tower_lane.get(b)
             if lane is None:
                 continue
-            left = (lane == "lo") if dirp > 0 else (lane == "hi")
+            left = lane == "lo"                        # v4h: x wird nicht gespiegelt -> links = kleines Roh-x
             out["L" if left else "R"] = b
         rest = [b for b in pr if b not in out.values()]
         for key in ("L", "R"):
@@ -427,7 +544,7 @@ class GameTracker:
             self.elx_read[p] = v
             if v == 0:
                 self.zero_since[p] = self.zero_since[p] or self.t
-                if (self.t - self.zero_since[p]) > 10000 and self.n > 50:
+                if (self.t - self.zero_since[p]) > ZERO_FLIP_MS and self.n > ZERO_FLIP_N:
                     if self.readable[p]:
                         self.readable[p] = False
                         self.elx_est[p] = START_ELIXIR
@@ -501,13 +618,18 @@ class GameTracker:
 
     def _fits(self, u, p, card=None):
         """passt die Einheit zu Spieler p? (Laufrichtung oder Haelfte)"""
+        if card is not None and u.card is not None and u.card in CARDS and u.card != card:
+            return False                               # v4c: HP-Tabelle sagt eine andere Karte
         if u.d and p in self.dirs:
             return u.d == self.dirs[p]
         yx = persp(u.yx, self.dirs[p]) if (u.yx is not None and p in self.dirs) else None
         if yx is not None:
             role = card_role(card) if card is not None else None
             return yx[0] < 0.55 or role == "spell" or card in ANYWHERE
-        return True
+        # v4c: noch keine Richtung/Position der Einheit -> erst zuordnen, wenn man es sieht (das Zeitfenster
+        # zaehlt ab Geburt). Vorher passte JEDE frische Einheit zum eigenen Zug -> Gegner-Einheiten wurden
+        # eigenen Zuegen zugeschlagen und fehlten in der Gegner-Elixier-Schaetzung.
+        return p not in self.dirs
 
     def _own_known(self):
         own = self.own if self.own is not None else self.own_hint
@@ -523,8 +645,12 @@ class GameTracker:
     def _attach(self, u, pl):
         pl["units"].append(u.b)
         u.play = pl
+        if pl.get("born0") is None or u.born < pl["born0"]:
+            pl["born0"] = u.born                       # v4i: erste Einheit dieses Zugs (fuer die Verzoegerungs-Messung)
         u.owner = pl["p"]
-        u.card = pl["card"]
+        if pl["card"] is not None or u.card is None:
+            u.card = pl["card"]                       # Hand-Karte hat Vorrang vor der HP-Tabelle
+        pl.setdefault("mhs", []).append(u.mh)          # fuer hp_tabelle.py
         n = len(pl["units"])
         for b in pl["units"]:
             if b in self.units:
@@ -577,9 +703,13 @@ class GameTracker:
             u = self.units.get(b)
             if u is None or u.mh != e["mh"]:
                 u = Unit(b, e["mh"], self.t)
+                u.card = card_by_hp(u.mh)              # v4: Karte per Max-HP (Zug-Karte ueberschreibt)
                 self.units[b] = u
                 self.new_buffer.append(u)
             u.hp = e["hp"]
+            tp = e.get("tp")
+            if tp and len(tp) == 2:
+                _vel_update(u, tp, self.t)             # v4i
             yx = unit_coords(e, self.norms)
             if yx is not None:
                 u.yx = yx
@@ -587,7 +717,7 @@ class GameTracker:
                     u.first_yx = yx
                     if u.play is not None and u.play["first_yx"] is None:
                         u.play["first_yx"] = yx
-            d = e.get("d") or 0
+            d = (e.get("td") or 0) if e.get("tp") else (e.get("d") or 0)   # v4f: Richtung aus echter Position
             if d and not u.d:
                 u.d = d
                 if u.play is not None:
@@ -601,6 +731,8 @@ class GameTracker:
             u = self.units.pop(b)
             if u.owner is not None:
                 self.dead_value[u.owner] += u.value
+                if u.yx is not None:
+                    self.recent_dead.append((self.t, u.owner, u.yx))
             if u in self.new_buffer:
                 self.new_buffer.remove(u)
         # offene Zuege: neue Einheiten im Zeitfenster zuordnen
@@ -627,11 +759,22 @@ class GameTracker:
                 self.value_per_hp.append(u.value / u.mh)
 
     def _orphan(self, u):
-        k = sorted(self.value_per_hp)[len(self.value_per_hp) // 2] if self.value_per_hp else 1 / 400.0
-        u.value = u.mh * k
+        if u.card is not None and u.card in CARDS:     # v4: Karte per Max-HP bekannt -> echte Kosten
+            u.value = CARDS[u.card][1] / max(1, _KN.COUNT.get(CARDS[u.card][0], 1))
+        else:
+            k = sorted(self.value_per_hp)[len(self.value_per_hp) // 2] if self.value_per_hp else 1 / 400.0
+            u.value = u.mh * k
         own = self.own if self.own is not None else self.own_hint
         if u.owner is None and own is not None and own >= 0 and self.hand.get(own):
-            u.owner = 1 - own
+            # v4b: nicht jede Einheit ohne Zug ist vom Gegner. War der eigene Zug unsichtbar (z.B. altes
+            # Spieler-Objekt nach Match-Start, Elixier 0), landete die eigene Einheit sonst beim Gegner
+            # ("Gegner-X-Bow", obwohl der Gegner keine hat).
+            mine = False
+            if u.card is not None and u.card in self.deck[own] and u.card not in self.deck[1 - own]:
+                mine = True                            # Karte aus dem eigenen Deck, beim Gegner nie gesehen
+            elif u.first_yx is not None and own in self.dirs and u.card not in ANYWHERE:
+                mine = persp(u.first_yx, self.dirs[own])[0] < 0.45   # auf der eigenen Haelfte aufgetaucht
+            u.owner = own if mine else 1 - own
         if u.owner is None and u.d and self.dirs:
             inv = {v: k2 for k2, v in self.dirs.items()}
             u.owner = inv.get(u.d)
@@ -639,10 +782,37 @@ class GameTracker:
         # sonst nie -> Schaetzung stieg immer auf 10. Jede nicht zuordenbare gegnerische Einheit kostet
         # ihren Wert (Naeherung: Wert ~ Elixier). Zauber (keine Einheit) und Kinder-Einheiten (Golem-Splitter,
         # Skelette aus Gebaeuden) bleiben dabei falsch.
+        # v4c: pro gegnerischem ZUG nur einmal abziehen, nicht pro Einheit; Kinder-Einheiten gar nicht.
         if (u.owner in (0, 1) and own is not None and own >= 0 and u.owner != own
                 and not self.readable[u.owner] and u.value > 0):
-            self.elx_est[u.owner] = max(0.0, self.elx_est[u.owner] - u.value)
-            self.est_ded["einheiten"] += u.value
+            self._deduct_opp(u)
+
+    def _deduct_opp(self, u):
+        q = u.owner
+        yx = u.first_yx or u.yx
+        self.recent_dead = [d for d in self.recent_dead if self.t - d[0] <= 2000]
+        self.opp_groups = [g for g in self.opp_groups if self.t - g[0] <= 3000]
+
+        def near(a, b, r):
+            return a is not None and b is not None and abs(a[0] - b[0]) <= r and abs(a[1] - b[1]) <= r
+        # Kind: taucht dort auf, wo gerade eine eigene Einheit des Gegners starb (Golem -> Golemites)
+        # oder neben einer seiner lebenden Einheiten, die schon > 1.5 s steht (Grabstein, Hexe, Huetten)
+        if any(o == q and near(yx, d, 0.06) for t, o, d in self.recent_dead) or \
+                any(v is not u and v.owner == q and (u.born - v.born) > 1500 and near(yx, v.yx, 0.06)
+                    for v in self.units.values()):
+            self.est_ded["kinder"] += u.value
+            return
+        # gleiche Gruppe: innerhalb 0.6 s und nah beieinander = derselbe Zug (Skelette, Barbaren ...)
+        for g in self.opp_groups:
+            if g[2] == q and abs(u.born - g[0]) <= 600 and (yx is None or g[1] is None or near(yx, g[1], 0.12)):
+                return
+        if u.card is not None and u.card in CARDS:
+            cost = float(CARDS[u.card][1])
+        else:
+            cost = min(9.0, u.value)                    # unbekannte Karte: HP-Schaetzung, hoechstens 9 Elixier
+        self.opp_groups.append((u.born, yx, q))
+        self.elx_est[q] = max(0.0, self.elx_est[q] - cost)
+        self.est_ded["einheiten"] += cost
 
     # ---------- Wissen ueber Karten ----------
     def likely_hand(self, p):

@@ -5,7 +5,7 @@
 #   1. Regeln, die das Spielen erzwingen oder verbieten:
 #        Zauber mit Wert (trifft mehr Elixier, als er kostet, oder holt einen Turm)
 #        Verteidigung (gegnerische Einheit nahe an unserem Turm)
-#        Bestrafen (Gegner hat kaum Elixier, wir viel)
+#        Bestrafen (Gegner hat kaum Elixier, wir viel) -- nur wenn sein Elixier GELESEN ist
 #        nicht lecken (10 Elixier)
 #        zurueckhalten (Gegner hat deutlich mehr Elixier und es brennt nichts)
 #   2. Kandidaten erzeugen: je spielbarer Karte die besten Zellen des Netzes + Profi-Zellen
@@ -18,6 +18,11 @@
 #      Gewichte: Zugbewerter nur so stark, wie er sich in der Pruefung bewaehrt hat;
 #      Profi-Bonus wird mit wachsender eigener Erfahrung schwaecher (min. 30 %).
 #   4. Auswahl: lernend = zufaellig nach Bewertung (+ Erkunden), --greedy = die beste.
+#
+# v2 (2026-12-02): Vorhalt. play.py setzt LEAD = gemessene Verzoegerung Tipp -> Einheit erscheint.
+#   Abwehr bekommt den Kandidaten "abfangen" (wo die Bedrohung steht, wenn unsere Truppe fertig ist),
+#   Zauber zielen auf die Position nach LEAD (+ Flugzeit, falls in SPELL_FLIGHT_S eingetragen).
+#   LEAD = 0 -> Verhalten wie vorher.
 import math
 import numpy as np
 
@@ -34,6 +39,14 @@ DEBUG = False
 SIM_TOP = 8               # so viele beste Kandidaten rechnet der Simulator nach
 P = {k: v[0] for k, v in tuning.PARAMS.items()}    # aktuelle Regel-Werte (play.py setzt sie je Match)
 KW = None                 # gemessene Kartenwerte (play.py laedt kartenwerte.json)
+LEAD = 0.0                # s: gemessene Verzoegerung Tipp -> Einheit (play.py setzt sie live; 0 = aus)
+# Flugzeit je Zauber (Name -> Sekunden), zusaetzlich zu LEAD. NICHT gemessen -> bewusst leer.
+# Messen: Zauber auf eine laufende Einheit, im collect-Log die Zeit vom Tipp bis zum HP-Abfall ablesen.
+SPELL_FLIGHT_S = {}
+
+
+def spell_lead(cid):
+    return LEAD + SPELL_FLIGHT_S.get(KN.name_of(cid), 0.0) if LEAD > 0 else 0.0
 
 
 def _clampcell(y, x, mask):
@@ -53,7 +66,7 @@ def _clampcell(y, x, mask):
 def weaker_lane_x(tr, p):
     """x der Bruecke vor dem schwaecheren gegnerischen Prinzessinnenturm (aus Sicht von p)"""
     tw = tr.towers_of(1 - p)
-    left = tr.tower_frac(tw.get("R")) <= tr.tower_frac(tw.get("L"))   # Gegner-"R" steht bei uns links
+    left = tr.tower_frac(tw.get("L")) <= tr.tower_frac(tw.get("R"))   # v4h: L/R = Bildschirm-Seite
     return 0.22 if left else 0.78
 
 
@@ -72,6 +85,10 @@ def candidates(tr, p, cid, pc, mask, thr, top=5):
         c, val, _ = spell_best(tr, p, cid)
         if c is not None:
             out[int(c)] = "zauber"
+        if LEAD > 0:                                   # v2: dort, wo die Einheiten beim Einschlag stehen
+            c2, val2, _ = KN.best_spell_cell(tr, p, cid, mask, cell_center, N_CELLS, spell_lead(cid))
+            if c2 is not None:
+                out.setdefault(int(c2), "vorhalt")
         return out
     if thr:
         u, ty, tx, val = thr[0]
@@ -85,6 +102,12 @@ def candidates(tr, p, cid, pc, mask, thr, top=5):
         c = _clampcell(max(0.03, ty - 0.18), tx, mask)  # etwas weiter hinten (Fernkaempfer)
         if c is not None:
             out.setdefault(c, "abwehr")
+        if LEAD > 0:                                    # v2: wo die Bedrohung steht, wenn unsere Truppe fertig ist
+            ya = tr.yx_ahead(u, p, LEAD + SIM.DEPLOY_S)
+            if ya is not None and u.v is not None:
+                c = _clampcell(max(0.03, ya[0] - 0.05), ya[1], mask)
+                if c is not None:
+                    out.setdefault(c, "abfangen")
     else:
         if siege:                                       # Belagerungsgebaeude: vorne in Turm-Reichweite, NICHT hinten
             lxs = weaker_lane_x(tr, p)
@@ -129,7 +152,7 @@ def pro_bonus(tr, p, cid, cell, thr, elixir, e_opp, src):
     y, x = cell_center(cell)
     b = 0.0
     if t["spell"]:
-        val = KN.spell_value(tr, p, cid, y, x)[0]
+        val = KN.spell_value(tr, p, cid, y, x, spell_lead(cid))[0]   # v2: mit Vorhalt (LEAD=0 -> wie vorher)
         b += 1.2 * (val - cost)                        # Zauber nur fuer Wert
         return b
     if thr:
@@ -151,7 +174,8 @@ def pro_bonus(tr, p, cid, cell, thr, elixir, e_opp, src):
             b -= 1.0                                   # Abwehrgebaeude ohne Bedrohung = Verschwendung
         if role in ("wincon", "tank") or t["bldg"]:
             b -= 1.2 * KN.opp_counter_prob(tr, p, cid)  # Gegner hat den Konter gerade auf der Hand
-            if e_opp <= PUNISH_OPP_MAX and elixir >= PUNISH_OWN_MIN and src in ("bruecke", "tasche", "belagerung"):
+            if tr.elx_known(1 - p) and e_opp <= PUNISH_OPP_MAX and elixir >= PUNISH_OWN_MIN \
+                    and src in ("bruecke", "tasche", "belagerung"):
                 b += P["punish_bonus"]                 # bestrafen
             if elixir >= 9 and src == "hinten":
                 b += 0.8                               # nicht lecken, Push hinten aufbauen
@@ -181,6 +205,11 @@ def decide(tr, p, pol, x, hand, legal, ps, z, h2, v, p_tick, rng, greedy, explor
         if not legal[k] or hand[k] is None or not KN.T(hand[k])["spell"]:
             continue
         c, val, kills = spell_best(tr, p, hand[k])
+        if LEAD > 0:                                    # v2: mit Vorhalt besser? dann den nehmen
+            m2 = placement_mask(tr, p, hand[k])
+            c2, val2, _ = KN.best_spell_cell(tr, p, hand[k], m2, cell_center, N_CELLS, spell_lead(hand[k]))
+            if c2 is not None and val2 > val:
+                c, val = c2, val2
         cost = card_cost(hand[k]) or 4
         if c is not None and val >= cost + P['spell_margin'] and (spell_hit is None or val - cost > spell_hit[2]):
             spell_hit = (k, c, val - cost)
@@ -194,16 +223,18 @@ def decide(tr, p, pol, x, hand, legal, ps, z, h2, v, p_tick, rng, greedy, explor
         nudges.append((6.0, "abwehr"))
     if leak:
         nudges.append((6.0, "volles elixier"))
-    if not thr and tr.readable[1 - p] and e_opp <= PUNISH_OPP_MAX and elixir >= PUNISH_OWN_MIN \
+    if not thr and tr.elx_known(1 - p) and e_opp <= PUNISH_OPP_MAX and elixir >= PUNISH_OWN_MIN \
             and any(legal[k] and card_role(hand[k]) in ("wincon", "tank") for k in range(4)):
         nudges.append((4.0, "bestrafen"))
-    if not thr and tr.readable[1 - p] and e_opp - elixir >= P['hold_diff'] and elixir < 9:
+    if not thr and tr.elx_known(1 - p) and e_opp - elixir >= P['hold_diff'] and elixir < 9:
         nudges.append((-3.0, None))                     # zurueckhalten
     if not thr and not leak and elixir < (P["save_elx"] if tr.mult() < 2 else P["save_elx"] - 2):
         nudges.append((-3.0, None))                     # Elixier sparen
     lg += w_rule * sum(v for v, _ in nudges)
     p_play = 1 / (1 + math.exp(-max(-30.0, min(30.0, lg))))
     want = (p_play >= 0.5) if greedy else (rng.random() < p_play)
+    if leak and legal.any():
+        want = True                                     # harte Regel: bei vollem Elixier immer spielen (nicht lecken)
     pos = [r for v, r in nudges if v > 0 and r]
     reason = (pos[0] if pos else "netz") if want else None
     if not want or not legal.any():

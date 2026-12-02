@@ -41,7 +41,7 @@ def _vals(kw, cid):
 
 
 def _raw(y, x, dirp):
-    return (y, x) if dirp > 0 else (1 - y, 1 - x)
+    return (y, x) if dirp > 0 else (1 - y, x)        # wie tracker.persp v4h: nur y spiegeln
 
 
 def build(tr, kw):

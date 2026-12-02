@@ -33,7 +33,7 @@ def tower_spots(tr):
             if b is None or tr.tower_frac(b) <= 0:
                 continue
             if tr.dirs[p] < 0:
-                y, x = 1 - y, 1 - x
+                y = 1 - y                              # wie tracker.persp v4h: nur y spiegeln
             out.append((p, "K" if key == "K" else "P", b, y * L, x * W))
     return out
 

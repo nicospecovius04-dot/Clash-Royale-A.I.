@@ -12,6 +12,11 @@
 #   Kritiker lernt V(s) -> Ziel (mit eingefrorener Kopie pro Epoche, stabiler)
 # Eigene Matches zaehlen mehr als Replays (Gewicht kommt aus build_dataset).
 # Vorhandenes Modell gleichen Namens wird weitertrainiert (alter Stand -> modelle\).
+#
+# Gespeichert wird die BESTE Epoche (Pruefungs-Wert = spielen? + Slot + Zelle +-1), nicht die letzte.
+# Beim Weitertrainieren zaehlt das Start-Modell als "Epoche 0": macht das Training die Politik nur
+# schlechter, bleiben deren Gewichte. Weitertrainieren startet mit Lernraten-Anlauf (1 Epoche),
+# weil Adam ohne gespeicherten Zustand sonst im ersten Schritt jedes Gewicht um ~lr verschiebt.
 import json, argparse, os, shutil, time
 import numpy as np
 
@@ -85,6 +90,25 @@ def main():
     def sub(ix):
         return {k: D[k][ix] for k in ("X", "sf", "ids", "slot_legal", "cell_mask", "y_play", "y_slot", "y_cell", "AF")}
 
+    def pol_score(m):
+        """Pruefungs-Wert der Politik: Mittel aus spielen?, Slot, Zelle +-1 (fehlend = 0)"""
+        vals = [m["play"], m["slot"], m["cell1"]]
+        return float(np.mean([v if np.isfinite(v) else 0.0 for v in vals]))
+
+    def snapshot():
+        return {"p": {k: v.copy() for k, v in net.p.items()}, "mu": net.mu.copy(), "sd": net.sd.copy()}
+
+    best, best_ep, best_score = None, None, -1.0
+    if prev is not None:
+        t0 = np.clip(0.5 * (R + D["D"] * np.clip(net.value(D["Xn"]), -80, 80)) + 0.5 * D["G"], -80, 80).astype(np.float32)
+        m0 = evaluate(net, D, va_idx, t0)
+        best, best_ep, best_score = snapshot(), 0, pol_score(m0)
+        print(f"Start-Modell (Epoche 0): Pruefung spielen? {m0['play']:.2f}  Slot {m0['slot']:.2f}  "
+              f"Zelle {m0['cell']:.2f} / +-1 {m0['cell1']:.2f}  -> Wert {best_score:.3f}")
+    n_batches = (len(tr_idx) + args.batch - 1) // args.batch
+    warm_steps = n_batches if prev is not None else 0     # Lernraten-Anlauf nur beim Weitertrainieren
+    step_i = 0
+
     for ep in range(1, args.epochs + 1):
         # eingefrorene Kopie des Kritikers fuer die Ziele dieser Epoche
         # Ziel = halb n-Step mit Kritiker (Bootstrap), halb echte Rueckgabe bis Match-Ende (Anker,
@@ -109,15 +133,29 @@ def main():
         losses = []
         for b in batches(len(tr_idx), args.batch, rng):
             ix = tr_idx[b]
-            losses.append(net.step(sub(ix), args.lr, w_pol[ix], D["w_val"][ix], target[ix].astype(np.float32),
+            step_i += 1
+            lr = args.lr * min(1.0, step_i / warm_steps) if warm_steps else args.lr
+            losses.append(net.step(sub(ix), lr, w_pol[ix], D["w_val"][ix], target[ix].astype(np.float32),
                                    w_q=D["w_q"][ix]))
-        if ep == 1 or ep % 5 == 0 or ep == args.epochs:
-            m = evaluate(net, D, va_idx, target)
+        m = evaluate(net, D, va_idx, target)
+        sc = pol_score(m)
+        mark = ""
+        if sc > best_score:
+            best, best_ep, best_score, mark = snapshot(), ep, sc, "  * beste bisher"
+        if ep == 1 or ep % 5 == 0 or ep == args.epochs or mark:
             lp = np.mean([l["play"] for l in losses]); lv = np.mean([l["value"] for l in losses])
             print(f"Epoche {ep:3d}  {mode:<11} Verlust spielen {lp:.3f} Kritiker {lv:.2f} | Pruefung: "
                   f"spielen? {m['play']:.2f} (Basis {m['base']:.2f})  Slot {m['slot']:.2f} (Zufall {m['slot_rand']:.2f}, n={m['n_slot']})  "
                   f"Zelle {m['cell']:.2f} / +-1 {m['cell1']:.2f} (n={m['n_cell']})  Kritiker r={m['vr']:+.2f}  "
-                  f"Zugbewerter r={m['qr']:+.2f} Vorteil r={m['qa']:+.2f} (n={m['n_q']})")
+                  f"Zugbewerter r={m['qr']:+.2f} Vorteil r={m['qa']:+.2f} (n={m['n_q']})  Wert {sc:.3f}{mark}")
+
+    # beste Epoche zurueckholen
+    if best is not None:
+        net.p, net.mu, net.sd = best["p"], best["mu"], best["sd"]
+        if best_ep == 0:
+            print(f"Keine Epoche besser als das Start-Modell (Wert {best_score:.3f}) -> Start-Gewichte bleiben")
+        else:
+            print(f"Beste Epoche: {best_ep} (Wert {best_score:.3f}) -> wird gespeichert")
 
     # alten Stand sichern, dann speichern
     if os.path.exists(args.out + ".npz"):
@@ -141,6 +179,7 @@ def main():
     meta["n_own_matches"] = dmeta.get("n_own_matches", 0)
     print(f"Zugbewerter: Pruefung Vorteil r={meta['q_adv_r']:+.2f} -> "
           f"{'wird live genutzt' if meta['q_adv_r'] >= 0.15 else 'noch zu ungenau, live nur schwach gewichtet'}")
+    meta["best_epoch"] = best_ep
     meta["trained"] = time.strftime("%Y-%m-%d %H:%M:%S")
     meta["n_samples"] = int(n)
     net.save(args.out, meta)

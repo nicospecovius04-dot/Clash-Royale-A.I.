@@ -8,6 +8,13 @@
 #        (spielt endlos, speichert jedes Match MIT seinen Entscheidungen, lernt alle 10 Matches,
 #         prueft jedes neue Modell und rollt es zurueck, wenn es schlechter gewinnt)
 #
+# v3 (2026-12-02): misst live die Verzoegerung Tipp -> Einheit im Speicher und die Platzierungs-Abweichung
+#   (messung.json, bleibt ueber Neustarts). v3a: crmem-Neustart mitten im Match setzt seine Zeit "t" auf 0
+#   zurueck -> play.py rechnet die Zeit fortlaufend weiter (sonst blieb "Abklingzeit" bis zum alten Stand
+#   gesperrt und der Bot spielte trotz 10 Elixier nicht mehr). v3b: Matches unter min_match_s ohne
+#   Turm-Entscheidung (3 Kronen) werden NICHT gewertet (kein 'Unentschieden' fuer abgebrochene Matches). Ab 5 Messungen bekommt tactics.LEAD den Median -> Abwehr
+#   "abfangen" und Zauber mit Vorhalt. Endbildschirm: nach dem OK-Tippen wird geprueft, ob er weg ist.
+#
 # Selbst-Lernen braucht Ausprobieren: standardmaessig entscheidet er zufaellig nach seinen
 # Wahrscheinlichkeiten (+ --explore Anteil komplett zufaelliger Zellen). --greedy = immer das Beste.
 import os, sys, json, time, argparse, subprocess, csv, shutil, threading, queue
@@ -77,6 +84,44 @@ def kill_crmem():
         pass
 
 
+LOCK = os.path.join(HERE, "play.lock")
+
+
+def _pid_alive(pid):
+    """True, wenn ein Prozess mit dieser PID laeuft. tasklist-Ausgabe als Bytes lesen:
+    deutsches Windows schreibt in der OEM-Codepage (cp850, 'ausgefuehrt' = 0x81),
+    text=True (cp1252) warf dabei im Reader-Thread UnicodeDecodeError."""
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                             capture_output=True, timeout=10).stdout or b""
+    except Exception:
+        return False
+    return f'"{pid}"'.encode("ascii") in out          # exaktes CSV-Feld, kein Teilstring-Treffer
+
+
+def take_lock():
+    """None = Sperre genommen; sonst die PID des anderen laufenden play.py"""
+    try:
+        old = int(open(LOCK).read().strip())
+    except Exception:
+        old = None
+    if old and old != os.getpid() and _pid_alive(old):
+        return old
+    try:
+        open(LOCK, "w").write(str(os.getpid()))
+    except Exception:
+        pass
+    return None
+
+
+def release_lock():
+    try:
+        if int(open(LOCK).read().strip()) == os.getpid():
+            os.remove(LOCK)
+    except Exception:
+        pass
+
+
 def adb_tap(x, y):
     subprocess.run([CFG["adb"], "shell", "input", "tap", str(int(x)), str(int(y))], capture_output=True)
 
@@ -113,9 +158,29 @@ def menu_action(kind, live):
             hits += 1
             time.sleep(1.5)
         if hits:
+            if kind == "end":
+                _end_gone_check(live)
             return
         print(f"  [bild] '{name}' nicht gefunden -- nehme die aufgenommene Tipp-Folge")
     run_seq("end_sequence" if kind == "end" else "start_sequence", live)
+    if kind == "end":
+        _end_gone_check(live)
+
+
+def _end_gone_check(live, tries=3):
+    """v3: nach dem OK-Tippen pruefen, ob der Endbildschirm wirklich weg ist; sonst nochmal tippen"""
+    if not live:
+        return
+    import buttons
+    for i in range(tries):
+        time.sleep(2.0)
+        seen = end_screen_seen()
+        if seen is None or not seen:
+            return                                   # weg (oder nicht pruefbar)
+        print(f"  [bild] Endbildschirm noch da -> 'ok' nochmal ({i + 1}/{tries})")
+        if not buttons.tap_button(CFG["adb"], "ok", adb_tap, timeout=5, live=live):
+            run_seq("end_sequence", live)
+    print("  [bild] Endbildschirm nach mehreren Versuchen noch da -- Kalibrierung 'ok' pruefen (python calibrate.py button ok)")
 
 
 def end_screen_seen():
@@ -144,6 +209,11 @@ def stillstand_is_end(now, last_change, last_rescan, last_check, seen_fn):
     return seen, now
 
 
+def opp_elx_txt(tr, own):
+    """Gegner-Elixier fuer die Anzeige: nur der gelesene Wert, sonst 'unbekannt' (keine Schaetzung)"""
+    return f"{tr.elx(1 - own):.1f}" if tr.elx_known(1 - own) else "unbekannt"
+
+
 def to_screen(y, x):
     a = CFG["arena_px"]
     return a["x0"] + x * (a["x1"] - a["x0"]), a["y_bot"] - y * (a["y_bot"] - a["y_top"])
@@ -168,6 +238,31 @@ class Recorder:
 
 
 RESULTS = os.path.join(HERE, "ergebnisse.csv")
+MESS = os.path.join(HERE, "messung.json")
+LAT_MIN, LAT_MAX, LAT_N = 0.05, 3.0, 5        # gueltiger Bereich (s) und Mindestanzahl fuer tactics.LEAD
+
+
+def load_mess():
+    try:
+        d = json.load(open(MESS, encoding="utf-8"))
+        return {"lat": [float(v) for v in d.get("lat", [])][-60:],
+                "err_y": [float(v) for v in d.get("err_y", [])][-60:],
+                "err_x": [float(v) for v in d.get("err_x", [])][-60:]}
+    except Exception:
+        return {"lat": [], "err_y": [], "err_x": []}
+
+
+def save_mess(ms):
+    try:
+        json.dump({k: v[-60:] for k, v in ms.items()}, open(MESS, "w", encoding="utf-8"))
+    except Exception:
+        pass
+
+
+def lead_from(ms):
+    """Median der gemessenen Verzoegerung, oder 0 (aus), solange zu wenig gemessen"""
+    v = ms["lat"]
+    return float(np.median(v)) if len(v) >= LAT_N else 0.0
 
 
 def log_result(model_id, res, crowns, phi, plays):
@@ -265,7 +360,7 @@ def spell_cell(tr, own, cm):
         s2[~cm] = -1
         return int(np.argmax(s2))
     tw = tr.towers_of(1 - own)
-    left = tr.tower_frac(tw.get("R")) <= tr.tower_frac(tw.get("L"))   # Gegner-"R" steht bei uns links
+    left = tr.tower_frac(tw.get("L")) <= tr.tower_frac(tw.get("R"))   # v4h: L/R = Bildschirm-Seite
     return cell_of(0.84, 0.25 if left else 0.75)
 
 
@@ -364,6 +459,10 @@ def main():
         print(f"[simulator] {n} Karten gemessen, Pruefung r={pol.meta.get('sim_r', 0):+.2f} "
               f"(n={pol.meta.get('n_sim', 0)}) -> {'AN' if on else 'aus (noch zu wenig Daten/zu ungenau)'}")
     load_kw()
+    MS = load_mess()
+    tactics.LEAD = lead_from(MS)
+    print(f"[messung] Tipp->Einheit: {len(MS['lat'])} Messungen"
+          + (f", Median {tactics.LEAD:.2f} s -> Vorhalt AN" if tactics.LEAD > 0 else f" -> Vorhalt aus (ab {LAT_N} Messungen)"))
     TUNE = tuning.load()
     print(f"[abstimmung] Regel-Werte: " + ", ".join(f"{k}={v:.2f}" for k, v in TUNE["mean"].items()))
 
@@ -373,7 +472,7 @@ def main():
     if args.from_file:
         proc, stream, args.live = None, open(args.from_file, encoding="utf-8"), False
     else:
-        cmd = f"su -c 'exec {CFG['crmem']} {CFG['pkg']} collect - 0 {CFG['tick_ms']}'"
+        cmd = f"su -c '{CFG['crmem']} {CFG['pkg']} collect - 0 {CFG['tick_ms']}; echo \"[crmem-exit] rc=$?\" >&2'"
         PROC = [None]
         QUE = [None]
         ST = [None]
@@ -398,8 +497,8 @@ def main():
                         if "neu gesucht" in ln:
                             RESCAN[0] = time.time()
                         continue
-                    if any(k in ln for k in ("Spieler", "Player-Objekte", "neu gesucht", "nicht gefunden", "FEHLER",
-                                             "Wartungsblock", "veraendert/verschwunden")):
+                    if any(k in ln for k in ("Spieler", "Player-Objekte", "neu gesucht", "Regionen", "[pos]", "nicht gefunden", "FEHLER",
+                                             "Wartungsblock", "veraendert/verschwunden", "crmem-exit", "Segmentation", "Terminated")):
                         print("[crmem] " + ln.strip())
                     if "neu gesucht" in ln:
                         RESCAN[0] = time.time()
@@ -437,7 +536,15 @@ def main():
                 except queue.Empty:
                     started = ST[0]["first"]
                     limit = CFG["silence_restart_s"] if started else CFG["startup_silence_s"]
-                    if time.time() - last_line > limit:
+                    quiet = time.time() - last_line
+                    bucket = int(quiet // 15)
+                    if bucket == 0:
+                        ST[0]["hb"] = 0
+                    elif bucket != ST[0].get("hb"):
+                        ST[0]["hb"] = bucket                  # Lebenszeichen alle 15 s, damit "haengt" sichtbar wird
+                        print(f"[crmem] {'sucht noch' if not started else 'schweigt'} seit {quiet:.0f} s, "
+                              f"keine Zeile auf stdout (Neustart nach {limit:.0f} s)")
+                    if quiet > limit:
                         if not started:
                             silent_restarts += 1
                             if silent_restarts >= CFG["max_silent_restarts"]:
@@ -455,7 +562,8 @@ def main():
                     except Exception:
                         rc = None
                     print(f"[crmem] Stream zu Ende nach {time.time() - ST[0]['t0']:.1f} s, "
-                          f"adb-Exitcode {rc} (143 = SIGTERM, 137 = SIGKILL, 139 = Absturz, 0 = normal, None = unbekannt)")
+                          f"adb-Exitcode {rc} (su meldet Signal-Tode oft als 0 -> massgeblich ist die Zeile [crmem-exit] rc=N: "
+                          f"143 = SIGTERM, 139 = Absturz, 130 = SIGINT, 0 = normal beendet)")
                     if eof_fails > 5:
                         break
                     time.sleep(3.0)
@@ -466,6 +574,10 @@ def main():
                 silent_restarts = 0
                 last_line = time.time()
                 yield ln
+        other = take_lock()
+        if other:
+            sys.exit(f"Es laeuft schon ein play.py (PID {other}). Zwei Boete toeten sich gegenseitig das crmem2 "
+                     f"auf dem Handy. Erst das andere Fenster mit Strg+C beenden.")
         kill_crmem()                              # Waisen vom letzten Lauf (Strg+C beendet nur den adb-Client)
         time.sleep(1.0)
         start_collect()
@@ -491,6 +603,7 @@ def main():
                 "ticks": [], "taps": [], "ev_seen": 0, "foreign": 0, "elx_chg": [0, 0], "elx_last": [None, None],
                 "own_deck": set(), "miss": 0, "pause_until": 0.0, "rescan_seen": RESCAN[0], "src": args.own}
     M = new_match()
+    KNOWN_DECK = set()                        # eigenes Deck aus gewerteten Matches (bleibt ueber Matches)
     slot_map = list(range(4))                 # Speicher-Slot -> Bildschirm-Slot (wird geprueft)
     x_flip = False                            # Bildschirm links/rechts gespiegelt? (wird geprueft)
     was_match, empty_since, last_sig, last_change, last_menu = False, None, None, time.time(), 0.0
@@ -529,7 +642,14 @@ def main():
     def finish_match(reason):
         nonlocal M, matches, since_train, pol, model_id, shift, prev_model_id, eval_after, explore
         tr, own = M["tr"], M["own"]
-        if own is not None and own >= 0 and tr.n > 50:
+        if own is not None and own >= 0 and tr.n > 50 and M["plays"] >= 3 and len(tr.deck.get(own) or []) >= 6:
+            KNOWN_DECK.clear(); KNOWN_DECK.update(tr.deck[own])   # Deck dieses Matches merken (fuer die Fremd-Hand-Pruefung)
+        dur = time.time() - M["start"]
+        if own is not None and own >= 0 and tr.n > 50 and dur < CFG["min_match_s"] \
+                and max(tr.crowns(own), tr.crowns(1 - own)) < 3:
+            print(f"[ergebnis] NICHT gewertet: Match nur {dur:.0f} s (unter {CFG['min_match_s']:.0f} s) ohne Entscheidung "
+                  f"-> abgebrochen oder falsches Ende, kein Eintrag in ergebnisse.csv")
+        elif own is not None and own >= 0 and tr.n > 50:
             t2 = replay_result(M)
             if t2 is not None:
                 if (t2.crowns(own), t2.crowns(1 - own)) != (tr.crowns(own), tr.crowns(1 - own)):
@@ -544,6 +664,18 @@ def main():
                     print(f"[abstimmung] {ch_}")
             print(f"[ergebnis] {'Sieg' if res > 0 else 'Niederlage' if res < 0 else 'Unentschieden'}  "
                   f"Kronen {tr.crowns(own)}:{tr.crowns(1 - own)}  Zuege {M['plays']}")
+        else:
+            print(f"[ergebnis] NICHT gewertet: eigener Spieler {own}, Ticks {tr.n} (noetig: eigener Spieler bekannt "
+                  f"und mehr als 50 Ticks) -> kein Eintrag in ergebnisse.csv, keine Abstimmung")
+        ml, my, mx = M.get("lat_m", []), M.get("err_m_y", []), M.get("err_m_x", [])
+        if ml or my:
+            MS["lat"] += ml; MS["err_y"] += my; MS["err_x"] += mx
+            save_mess(MS)
+            tactics.LEAD = lead_from(MS)
+            print(f"[messung] dieses Match: Tipp->Einheit "
+                  f"{('%.2f s (n=%d)' % (np.median(ml), len(ml))) if ml else '-'}, Platzierung daneben "
+                  f"{('y %.3f / x %.3f (n=%d)' % (np.median(np.abs(my)), np.median(np.abs(mx)), len(my))) if my else '-'}"
+                  f"  -> Vorhalt {('%.2f s' % tactics.LEAD) if tactics.LEAD > 0 else 'aus'}")
         matches += 1
         print(f"[auto] Match {matches} vorbei ({reason}) -> Ende wegklicken")
         menu_action("end", args.live)
@@ -576,14 +708,29 @@ def main():
                 since_train = 0
         M = new_match()
 
+    T_OFF, T_LAST = [0], [None]               # v3a: Zeit-Versatz nach crmem-Neustart (crmem zaehlt t ab seinem Start)
     try:
+        n_junk = 0
         for line in stream:
             if not line.startswith("{"):
+                n_junk += 1                              # bisher still verworfen -> sah aus wie "haengt"
+                if n_junk <= 5 or n_junk % 100 == 0:
+                    print(f"[crmem-stdout] keine JSON-Zeile #{n_junk}: {line.strip()[:160]!r}")
                 continue
             try:
                 tk = json.loads(line)
             except ValueError:
+                n_junk += 1
+                if n_junk <= 5 or n_junk % 100 == 0:
+                    print(f"[crmem-stdout] kaputte JSON-Zeile #{n_junk}: {line.strip()[:160]!r}")
                 continue
+            if isinstance(tk.get("t"), (int, float)):
+                if T_LAST[0] is not None and tk["t"] + T_OFF[0] < T_LAST[0] - 500:
+                    T_OFF[0] = T_LAST[0] - tk["t"] + CFG["tick_ms"]
+                    print(f"[zeit] crmem-Zeit sprang zurueck (Neustart) -> wird fortlaufend weitergezaehlt "
+                          f"(Versatz {T_OFF[0] / 1000:.1f} s)")
+                tk["t"] = tk["t"] + T_OFF[0]
+                T_LAST[0] = tk["t"]
             wall = time.time()
             # ---------- Menue / Match-Ende ----------
             if not tk.get("ents"):
@@ -607,6 +754,20 @@ def main():
                     if sig == last_sig:
                         continue                         # noch der alte Endbildschirm
                     post_end = False
+                if sig == last_sig and was_match and wall - last_change > CFG["freeze_s"] \
+                        and wall - M.get("diag_t", 0.0) >= 15.0:
+                    why = []
+                    if wall - M["start"] <= CFG["min_match_s"]:
+                        why.append(f"Match erst {wall - M['start']:.0f} s alt (min_match_s={CFG['min_match_s']:.0f})")
+                    if wall - last_menu <= 12:
+                        why.append("letzte Menue-Aktion vor weniger als 12 s")
+                    if not args.from_file and wall - RESCAN[0] < CFG["rescan_quiet_s"]:
+                        why.append(f"crmem-Neusuche/Neustart vor {wall - RESCAN[0]:.0f} s (Ruhe {CFG['rescan_quiet_s']:.0f} s)")
+                    if not why:
+                        why.append("Endbildschirm ('ok'-Button) nicht erkannt oder nicht pruefbar")
+                    M["diag_t"] = wall
+                    print(f"[auto] Daten stehen seit {wall - last_change:.0f} s still, Match-Ende noch nicht erkannt: "
+                          + "; ".join(why))
                 if sig != last_sig:
                     last_sig, last_change = sig, wall
                     was_match = True
@@ -728,6 +889,10 @@ def main():
                 if pl and own in tr.dirs and card_role(q["card"]) != "spell":
                     y, x = persp(pl["first_yx"], tr.dirs[own])
                     M["x_pairs"].append((q["x"], x))
+                    if q.get("y") is not None and pl["first_yx"] is not None and pl.get("units"):
+                        # v3: Platzierungs-Abweichung (Ziel - gesehen), nur Truppen/Gebaeude mit tp
+                        M.setdefault("err_m_y", []).append(round(q["y"] - y, 4))
+                        M.setdefault("err_m_x", []).append(round(q["x"] - x, 4))
                     M["pending_x"].remove(q)
                 elif tk["t"] - q["t"] > 5000:
                     M["pending_x"].remove(q)
@@ -831,6 +996,19 @@ def main():
                     M["dir_probe"] = wall
                     M["taps"].append(tk["t"])
 
+            # ---------- v3: Verzoegerung Tipp -> erste Einheit im Speicher messen ----------
+            if args.live and own is not None and own >= 0:
+                for pl in tr.plays[-8:]:
+                    if pl["p"] != own or pl.get("lat_done") or pl.get("born0") is None:
+                        continue
+                    b0 = pl["born0"]
+                    tps = [tp for tp in M["taps"][-8:] if 0 <= b0 - tp <= LAT_MAX * 1000]
+                    pl["lat_done"] = True
+                    if tps and card_role(pl["card"]) != "spell":
+                        lat = (b0 - max(tps)) / 1000.0     # juengster Tipp vor der Einheit
+                        if LAT_MIN <= lat <= LAT_MAX:
+                            M.setdefault("lat_m", []).append(round(lat, 3))
+
             # ---------- Gegner-Zuege anzeigen ----------
             if own is not None and own >= 0:
                 seen = M.setdefault("opp_seen", 0)
@@ -848,7 +1026,7 @@ def main():
                         where = f"  {'links' if xx2 < 0.45 else 'rechts' if xx2 > 0.55 else 'Mitte'}, " \
                                 f"{'bei uns' if yy < 0.5 else 'bei ihm'} (y={yy:.2f})"
                     print(f"t={tr.rel_t():5.1f}s  [gegner] {nm} ({pl['cost'] or '?'}){where}"
-                          f"  Gegner-Elixier {tr.elx(1 - own):.1f}{'' if tr.readable[1 - own] else ' (geschaetzt)'}")
+                          f"  Gegner-Elixier {opp_elx_txt(tr, own)}")
                 M["opp_seen"] = seen
 
             # ---------- Gegner-Einheiten OHNE erkannten Zug (z.B. wenn sein Elixier nicht lesbar ist) ----------
@@ -863,8 +1041,9 @@ def main():
                     if u.play is not None:
                         continue                         # kommt schon als Zug oben
                     nm = CARDS.get(u.card, (f"#{u.card}" if u.card is not None else "?",))[0]
-                    print(f"t={tr.rel_t():5.1f}s  [gegner-einheit] {nm}  Wert {u.value:.1f}  "
-                          f"Gegner-Elixier {tr.elx(1 - own):.1f}{'' if tr.readable[1 - own] else ' (geschaetzt)'}")
+                    yx = tr.yx_of(u, own)
+                    print(f"t={tr.rel_t():5.1f}s  [gegner-einheit] {nm}  Max-HP {u.mh}  Wert {u.value:.1f} (geschaetzt aus Max-HP)"
+                          f"{'' if yx is None else f'  y={yx[0]:.2f} x={yx[1]:.2f}'}  Gegner-Elixier {opp_elx_txt(tr, own)}")
 
             # ---------- Entscheidung ----------
             ready = tr.n >= 25 and own in tr.dirs and tr.hand[own]
@@ -874,8 +1053,7 @@ def main():
                 n_opp = sum(1 for u in tr.units.values() if u.owner == 1 - own)
                 n_own = sum(1 for u in tr.units.values() if u.owner == own)
                 print(f"  warte: eigener={own}  fehlt: {', '.join(why)}  Elixier gelesen {tk.get('elx')}  "
-                      f"Tracker: ich {tr.elx(own):.1f}, Gegner {tr.elx(1 - own):.1f}"
-                      f"{'' if tr.readable[1 - own] else ' (geschaetzt)'}  Einheiten ich/Gegner {n_own}/{n_opp}")
+                      f"Tracker: ich {tr.elx(own):.1f}, Gegner {opp_elx_txt(tr, own)}  Einheiten ich/Gegner {n_own}/{n_opp}")
                 last_status = wall
             if ready:
                 elixir = tr.elx(own)
@@ -889,14 +1067,26 @@ def main():
                 # oder 2.5 s um sind -> kein Nachlegen auf veraltetem Stand
                 waiting = lt is not None and not lt.get("judged") and now - lt["t"] < 2.5
                 cool = now - M["last_play"] >= CFG["cooldown_s"] and wall >= M["pause_until"] and not waiting
+                # fremde Hand? (z.B. altes/anderes Spieler-Objekt nach Match-Start: Hog/3M/Ram/Ice Golem)
+                # -> nicht tippen, crmem frisch suchen lassen
+                foreign = len(KNOWN_DECK) >= 6 and len([c for c in hand if c is not None and c not in KNOWN_DECK]) >= 3
+                if foreign:
+                    cool = False
+                    if wall - M.get("foreign_warn", 0) > 10:
+                        M["foreign_warn"] = wall
+                        print(f"[pruefung] Hand {[CARDS.get(c, ('#%s' % c,))[0] for c in hand]} passt nicht zum eigenen Deck "
+                              f"-> nicht spielen, crmem sucht neu")
+                        if not args.from_file and wall - M.get("restarted", 0) > 30:
+                            M["restarted"] = wall
+                            RESTART[0] = True
                 want, ch = (tactics.decide(tr, own, pol, x, hand, legal, ps, z, h2, v, p_tick, rng,
                                            args.greedy, explore) if cool else (False, None))
                 if wall - last_status > CFG["status_every_s"]:
                     names = [CARDS.get(c, (f"#{c}",))[0] for c in hand]
-                    print(f"  t={tr.rel_t():5.1f}s  Elixier {elixir:4.1f}/{tr.elx(1 - own):4.1f}"
-                          f"{'' if tr.readable[1 - own] else '(geschaetzt)'}  Hand {names}  "
+                    print(f"  t={tr.rel_t():5.1f}s  Elixier {elixir:4.1f}/{opp_elx_txt(tr, own)}  Hand {names}  "
                           f"p={p_tick:.2f}  Wert {v:+.1f}  Tempo {tr.mult():.0f}x  "
-                          f"[diag: gemessen {tr.regen / 0.35714:.2f}x, Gegner-Abzug Einheiten {tr.est_ded['einheiten']:.1f} Zuege {tr.est_ded['zuege']:.1f}]")
+                          f"Vorhalt {('%.2fs' % tactics.LEAD) if tactics.LEAD > 0 else 'aus'}  "
+                          f"[diag: gemessen {tr.regen / 0.35714:.2f}x]")
                     last_status = wall
                 if want and ch is not None:
                     k, c = ch["k"], ch["cell"]
@@ -925,7 +1115,7 @@ def main():
                         M["plays"] += 1
                         M["last_try"] = {"t": now, "card": cid, "elx": elixir, "hand": list(hand), "mem": k,
                                          "spell": card_role(cid) == "spell",
-                                         "screen": slot_map[k], "x": xx}
+                                         "screen": slot_map[k], "x": xx, "y": y}
             if rec:
                 out = dict(tk)
                 out["own"] = own
@@ -952,6 +1142,7 @@ def main():
                 pass
             if not args.from_file:
                 kill_crmem()
+                release_lock()
 
 
 if __name__ == "__main__":
