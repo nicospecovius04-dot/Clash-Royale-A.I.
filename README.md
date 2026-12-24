@@ -3,7 +3,7 @@
 Ein Bot für **Clash Royale** (`com.supercell.clashroyale`), der auf einem gerooteten Android-Gerät
 den Spielzustand **extern aus dem Speicher liest** und per `adb` Karten setzt. Er lernt aus
 Top-Ladder-Replays und vor allem aus seinen **eigenen Matches** (Offline-Reinforcement-Learning)
-und spielt vollautomatisch im Trainingslager: Match starten, spielen, Ende wegklicken, aufnehmen,
+und spielt vollautomatisch im Kampfmodus: Match starten, spielen, Ende wegklicken, aufnehmen,
 alle 10 Matches nachtrainieren.
 
 > Status: experimentell. Getestet auf Samsung Galaxy S7 (arm64, Magisk-Root) mit einem festen
